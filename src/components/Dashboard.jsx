@@ -1,85 +1,115 @@
 import React, { useState, useEffect } from 'react';
-import { Eraser, PenTool, Zap, FileImage, ArrowUpRight, Share2, Download as DownloadIcon, Trash2, Clock } from 'lucide-react';
+import { Eraser, PenTool, Zap, FileImage, ArrowUpRight, Share2, Download as DownloadIcon, Trash2, Clock, Cpu, Image } from 'lucide-react';
 import { getRecentFiles, deleteRecentFile } from '../utils/recentFiles';
 import { shareFile, downloadAndSaveFile } from '../utils/downloadHelper';
+
+const STATS_KEY = 'paimon_stats_count';
+
+function getRelativeTime(isoString) {
+  const diff = Date.now() - new Date(isoString).getTime();
+  const mins  = Math.floor(diff / 60000);
+  const hours = Math.floor(diff / 3600000);
+  const days  = Math.floor(diff / 86400000);
+  if (mins < 1)   return 'Ahora mismo';
+  if (mins < 60)  return `Hace ${mins} min`;
+  if (hours < 24) return `Hace ${hours}h`;
+  if (days === 1) return 'Ayer';
+  return `Hace ${days} días`;
+}
 
 export default function Dashboard({ onSelectTool }) {
   const tools = [
     {
       id: 'eraser',
       title: 'Magic Eraser',
-      description: 'Elimina fondos con IA. Editor manual incluido.',
+      description: 'Elimina fondos con IA ISNet. Refina bordes manualmente.',
       icon: <Eraser size={22} />,
-      color: '#f43f5e'
+      color: '#f43f5e',
+      badge: { label: 'IA', cls: 'badge-ai' },
     },
     {
       id: 'vectorizer',
       title: 'Vectorizer',
-      description: 'Convierte logos a SVG escalable infinitamente.',
+      description: 'Convierte imágenes a SVG escalable con VTracer WASM.',
       icon: <PenTool size={22} />,
-      color: '#a34dff'
+      color: '#a855f7',
+      badge: { label: 'WASM', cls: 'badge-wasm' },
     },
     {
       id: 'upscaler',
       title: 'AI Upscaler',
-      description: 'Aumenta resolución con redes neuronales ESRGAN.',
+      description: 'Aumenta resolución con ESRGAN y Swin2SR Transformer.',
       icon: <Zap size={22} />,
-      color: '#4d79ff'
+      color: '#3b82f6',
+      badge: { label: 'IA', cls: 'badge-ai' },
     },
     {
       id: 'converter',
       title: 'Converter',
-      description: 'Exporta a PNG, JPEG, WEBP o PDF.',
+      description: 'Exporta a PNG, JPEG, WEBP o PDF sin perder calidad.',
       icon: <FileImage size={22} />,
-      color: '#10b981'
-    }
+      color: '#10b981',
+      badge: { label: 'Offline', cls: 'badge-offline' },
+    },
   ];
 
   const hour = new Date().getHours();
-  const greeting = hour < 12 ? 'Buenos días' : hour < 19 ? 'Buenas tardes' : 'Buenas noches';
+  const greeting =
+    hour < 12 ? 'Buenos días' :
+    hour < 19 ? 'Buenas tardes' : 'Buenas noches';
 
   const [recentFiles, setRecentFiles] = useState([]);
+  const [processedCount, setProcessedCount] = useState(0);
 
   useEffect(() => {
     setRecentFiles(getRecentFiles());
+    setProcessedCount(parseInt(localStorage.getItem(STATS_KEY) || '0', 10));
   }, []);
 
-  const handleDelete = (id) => {
-    setRecentFiles(deleteRecentFile(id));
-  };
-
-  const handleShare = (file) => {
-    shareFile(file.dataUrl, file.name);
-  };
-
-  const handleDownload = (file) => {
-    downloadAndSaveFile(file.dataUrl, file.name, file.type);
-  };
+  const handleDelete   = (id) => setRecentFiles(deleteRecentFile(id));
+  const handleShare    = (file) => shareFile(file.dataUrl, file.name);
+  const handleDownload = (file) => downloadAndSaveFile(file.dataUrl, file.name, file.type);
 
   return (
     <div className="dashboard-container">
-      <div className="dashboard-greeting">
+      {/* Greeting */}
+      <div className="dashboard-greeting fade-in-up">
         <h2>PAIMON</h2>
         <p>{greeting} — ¿Con qué herramienta empezamos hoy?</p>
+        {processedCount > 0 && (
+          <div className="dashboard-stats">
+            <Cpu size={12} />
+            <span><strong>{processedCount}</strong> {processedCount === 1 ? 'imagen procesada' : 'imágenes procesadas'}</span>
+          </div>
+        )}
       </div>
 
+      {/* Tool Cards */}
       <div className="tools-grid">
-        {tools.map((tool) => (
+        {tools.map((tool, i) => (
           <div
             key={tool.id}
-            className="tool-card"
+            className={`tool-card stagger-${i + 1}`}
             onClick={() => onSelectTool(tool.id)}
             style={{ '--hover-color': tool.color }}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => e.key === 'Enter' && onSelectTool(tool.id)}
+            aria-label={`Abrir ${tool.title}`}
           >
             <div className="tool-card-top">
               <div className="tool-icon" style={{ color: tool.color }}>
                 {tool.icon}
               </div>
               <div className="tool-action-icon">
-                <ArrowUpRight size={18} />
+                <ArrowUpRight size={17} />
               </div>
             </div>
+
             <div className="tool-content">
+              <div className="tool-card-badges">
+                <span className={`badge ${tool.badge.cls}`}>{tool.badge.label}</span>
+              </div>
               <h2>{tool.title}</h2>
               <p>{tool.description}</p>
             </div>
@@ -87,33 +117,57 @@ export default function Dashboard({ onSelectTool }) {
         ))}
       </div>
 
+      {/* Recent Files */}
       {recentFiles.length > 0 && (
-        <div className="recent-files-section" style={{ marginTop: '3rem' }}>
-          <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '1.2rem', marginBottom: '1.5rem', color: 'var(--c-text-2)' }}>
-            <Clock size={20} /> Trabajos Recientes
-          </h3>
-          <div className="recent-files-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: '1rem' }}>
-            {recentFiles.map(file => (
-              <div key={file.id} className="recent-file-card" style={{ background: 'var(--c-surface-2)', borderRadius: '12px', padding: '0.8rem', border: '1px solid var(--c-border)', display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
-                <div style={{ aspectRatio: '1', borderRadius: '8px', overflow: 'hidden', background: '#000', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  {file.type.startsWith('image/') || file.dataUrl.startsWith('data:image/') ? (
-                    <img src={file.dataUrl} alt={file.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+        <div className="recent-files-section fade-in-up">
+          <div className="recent-files-header">
+            <Clock size={15} />
+            Trabajos Recientes
+          </div>
+          <div className="recent-files-grid">
+            {recentFiles.map((file, idx) => (
+              <div
+                key={file.id}
+                className="recent-file-card"
+                style={{ animationDelay: `${idx * 40}ms` }}
+              >
+                <div className="recent-file-thumbnail">
+                  {(file.type.startsWith('image/') || file.dataUrl?.startsWith('data:image/')) ? (
+                    <img src={file.dataUrl} alt={file.name} />
                   ) : (
-                    <FileImage size={32} color="var(--c-text-3)" />
+                    <Image size={28} color="var(--c-text-3)" />
                   )}
                 </div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--c-text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {file.name}
+                <div>
+                  <div className="recent-file-name" title={file.name}>{file.name}</div>
+                  {file.timestamp && (
+                    <div className="recent-file-time">{getRelativeTime(file.timestamp)}</div>
+                  )}
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 'auto' }}>
-                  <button onClick={() => handleShare(file)} style={{ background: 'none', border: 'none', color: 'var(--c-text-2)', cursor: 'pointer', padding: '4px' }}>
-                    <Share2 size={16} />
+                <div className="recent-file-actions">
+                  <button
+                    className="recent-file-action-btn"
+                    onClick={() => handleShare(file)}
+                    title="Compartir"
+                    aria-label="Compartir archivo"
+                  >
+                    <Share2 size={14} />
                   </button>
-                  <button onClick={() => handleDownload(file)} style={{ background: 'none', border: 'none', color: 'var(--c-text-2)', cursor: 'pointer', padding: '4px' }}>
-                    <DownloadIcon size={16} />
+                  <button
+                    className="recent-file-action-btn"
+                    onClick={() => handleDownload(file)}
+                    title="Descargar"
+                    aria-label="Descargar archivo"
+                  >
+                    <DownloadIcon size={14} />
                   </button>
-                  <button onClick={() => handleDelete(file.id)} style={{ background: 'none', border: 'none', color: 'var(--c-danger)', cursor: 'pointer', padding: '4px' }}>
-                    <Trash2 size={16} />
+                  <button
+                    className="recent-file-action-btn danger"
+                    onClick={() => handleDelete(file.id)}
+                    title="Eliminar"
+                    aria-label="Eliminar archivo reciente"
+                  >
+                    <Trash2 size={14} />
                   </button>
                 </div>
               </div>
@@ -124,4 +178,3 @@ export default function Dashboard({ onSelectTool }) {
     </div>
   );
 }
-

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Sun, Moon, ArrowLeft, ChevronLeft } from 'lucide-react';
+import { Sun, Moon, ChevronLeft } from 'lucide-react';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import './index.css';
@@ -13,17 +13,17 @@ import AnimatedLogo from './components/AnimatedLogo';
 
 /* ─── TOOL LABELS ─── */
 const TOOL_LABELS = {
-  eraser: 'Magic Eraser',
-  vectorizer: 'Vectorizer',
-  upscaler: 'AI Upscaler',
+  eraser:    'Magic Eraser',
+  vectorizer:'Vectorizer',
+  upscaler:  'AI Upscaler',
   converter: 'Converter',
 };
 
 /* ─── SPLASH ─── */
 function SplashScreen({ onFinish }) {
   useEffect(() => {
-    const timer = setTimeout(onFinish, 3400);
-    return () => clearTimeout(timer);
+    const t = setTimeout(onFinish, 3400);
+    return () => clearTimeout(t);
   }, [onFinish]);
 
   return (
@@ -38,46 +38,48 @@ function SplashScreen({ onFinish }) {
 
 /* ─── APP ─── */
 export default function App() {
-  const [showSplash, setShowSplash]   = useState(true);
-  const [theme, setTheme]             = useState('dark');
-  const [activeTool, setActiveTool]   = useState(null);
+  const [showSplash, setShowSplash] = useState(true);
+  const [theme, setTheme]           = useState(() => localStorage.getItem('paimon_theme') || 'dark');
+  const [activeTool, setActiveTool] = useState(null);
 
-  /* Persist theme to <html> */
+  /* Persist theme + sync StatusBar */
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
-    document
-      .querySelector('meta[name="theme-color"]')
-      ?.setAttribute('content', theme === 'dark' ? '#06060a' : '#f0f0f5');
+    localStorage.setItem('paimon_theme', theme);
+    const color = theme === 'dark' ? '#06060a' : '#f5f5fa';
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', color);
+
+    // Update Android status bar color dynamically
+    if (Capacitor.isNativePlatform()) {
+      import('@capacitor/status-bar').then(({ StatusBar, Style }) => {
+        StatusBar.setBackgroundColor({ color }).catch(() => {});
+        StatusBar.setStyle({ style: theme === 'dark' ? Style.Dark : Style.Light }).catch(() => {});
+        StatusBar.setOverlaysWebView({ overlay: true }).catch(() => {});
+      }).catch(() => {});
+    }
   }, [theme]);
 
-  /* Native Back Button Handler */
+  /* Native Back Button */
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
-
     const listener = CapacitorApp.addListener('backButton', () => {
-      if (activeTool) {
-        setActiveTool(null);
-      } else {
-        CapacitorApp.exitApp();
-      }
+      if (activeTool) setActiveTool(null);
+      else CapacitorApp.exitApp();
     });
-
-    return () => {
-      listener.then(l => l.remove());
-    };
+    return () => { listener.then(l => l.remove()); };
   }, [activeTool]);
 
-  const toggleTheme = () => setTheme(p => (p === 'dark' ? 'light' : 'dark'));
+  const toggleTheme = () => setTheme(p => p === 'dark' ? 'light' : 'dark');
 
   return (
     <>
       {showSplash && <SplashScreen onFinish={() => setShowSplash(false)} />}
 
-      {/* ─── NEON BACKGROUND ORBS ─── */}
+      {/* Ambient background orbs */}
       <div className="neon-background" aria-hidden="true">
-        <div className="orb orb-1"></div>
-        <div className="orb orb-2"></div>
-        <div className="orb orb-3"></div>
+        <div className="orb orb-1" />
+        <div className="orb orb-2" />
+        <div className="orb orb-3" />
       </div>
 
       {/* ─── HEADER ─── */}
@@ -94,21 +96,12 @@ export default function App() {
             </button>
           ) : (
             <div className="logo" aria-label="Paimon Design Assistant">
-              <img
-                src="/favicon.png"
-                alt=""
-                className="header-logo-img"
-                aria-hidden="true"
-              />
+              <img src="/favicon.png" alt="" className="header-logo-img" aria-hidden="true" />
               <span>PAIMON</span>
             </div>
           )}
-
-          {/* Show active tool name in header when inside a tool */}
           {activeTool && (
-            <span className="header-tool-name">
-              {TOOL_LABELS[activeTool]}
-            </span>
+            <span className="header-tool-name">{TOOL_LABELS[activeTool]}</span>
           )}
         </div>
 
@@ -123,7 +116,7 @@ export default function App() {
 
       {/* ─── MAIN ─── */}
       <main className="main-content">
-        {!activeTool           && <Dashboard onSelectTool={setActiveTool} />}
+        {!activeTool             && <Dashboard onSelectTool={setActiveTool} />}
         {activeTool === 'eraser'    && <MagicEraser />}
         {activeTool === 'vectorizer' && <Vectorizer />}
         {activeTool === 'upscaler'   && <Upscaler />}

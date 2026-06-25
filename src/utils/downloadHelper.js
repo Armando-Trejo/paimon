@@ -5,102 +5,177 @@ import { Toast } from '@capacitor/toast';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { addRecentFile } from './recentFiles';
 
-const showWebToast = (message) => {
+// ─── Web toast fallback ───────────────────────────────────────────────────────
+const showWebToast = (message, durationMs = 3500) => {
+  const existing = document.getElementById('paimon-toast');
+  if (existing) existing.remove();
   const toast = document.createElement('div');
-  toast.style.cssText = 'position:fixed;bottom:30px;left:50%;transform:translateX(-50%);background:rgba(20,20,30,0.9);color:#fff;padding:12px 24px;border-radius:24px;z-index:9999;font-size:14px;box-shadow:0 10px 25px rgba(0,0,0,0.5);border:1px solid rgba(255,255,255,0.1);transition:opacity 0.3s ease;white-space:nowrap;';
-  toast.innerText = message;
+  toast.id = 'paimon-toast';
+  toast.style.cssText = [
+    'position:fixed;bottom:30px;left:50%;transform:translateX(-50%);',
+    'background:rgba(20,20,30,0.93);color:#fff;padding:12px 22px;',
+    'border-radius:24px;z-index:99999;font-size:14px;font-weight:500;',
+    'box-shadow:0 10px 30px rgba(0,0,0,0.55);border:1px solid rgba(168,85,247,0.25);',
+    'transition:opacity 0.3s ease;white-space:nowrap;pointer-events:none;',
+    'display:flex;align-items:center;gap:8px;',
+  ].join('');
+  toast.innerHTML = `<span style="font-size:16px">✅</span><span>${message}</span>`;
   document.body.appendChild(toast);
   setTimeout(() => {
     toast.style.opacity = '0';
-    setTimeout(() => document.body.removeChild(toast), 300);
-  }, 3500);
+    setTimeout(() => toast.remove(), 350);
+  }, durationMs);
 };
 
+// ─── Convert blob URL → base64 ───────────────────────────────────────────────
+async function blobUrlToBase64(blobUrl) {
+  const response = await fetch(blobUrl);
+  const blob = await response.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(reader.result.split(',')[1]);
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+// ─── Compress large images before heavy AI processing ────────────────────────
 /**
- * Helper to download files natively or via web.
- * @param {string} dataUrl - Data URL (e.g. data:image/png;base64,...) or Blob URL.
- * @param {string} filename - Desired filename
- * @param {string} mimeType - Optional mime type
+ * Resize dataUrl/blobUrl to maxSide px (longest side) while keeping aspect ratio.
+ * Returns a new dataUrl. Falls through unchanged if already small enough.
+ */
+export async function compressImageIfNeeded(sourceUrl, maxSide = 1200, quality = 0.88) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const { naturalWidth: w, naturalHeight: h } = img;
+      const longest = Math.max(w, h);
+      if (longest <= maxSide) {
+        resolve(sourceUrl); // Already small enough
+        return;
+      }
+      const scale = maxSide / longest;
+      const canvas = document.createElement('canvas');
+      canvas.width  = Math.round(w * scale);
+      canvas.height = Math.round(h * scale);
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = () => resolve(sourceUrl);
+    img.src = sourceUrl;
+  });
+}
+
+// ─── Schedule a file-open notification ───────────────────────────────────────
+async function scheduleFileNotification(filename) {
+  try {
+    const permResult = await LocalNotifications.requestPermissions();
+    if (permResult.display !== 'granted') return;
+
+    const notifId = Math.floor((Date.now() / 1000) % 2147483647);
+
+    await LocalNotifications.registerActionTypes({
+      types: [
+        {
+          id: 'FILE_SAVED',
+          actions: [
+            { id: 'view', title: 'Ver archivo' },
+          ],
+        },
+      ],
+    });
+
+    await LocalNotifications.schedule({
+      notifications: [
+        {
+          title: '📁 Imagen Guardada — Paimon',
+          body: `${filename} guardado en la carpeta Paimon`,
+          id: notifId,
+          actionTypeId: 'FILE_SAVED',
+          schedule: { at: new Date(Date.now() + 800) },
+          smallIcon: 'ic_stat_icon_config_sample',
+        },
+      ],
+    });
+  } catch (err) {
+    console.log('Notification scheduling failed:', err);
+  }
+}
+
+// ─── Main download/save helper ────────────────────────────────────────────────
+/**
+ * Save a file natively (Android) or via browser download.
+ * @param {string} dataUrl - data: URL or blob: URL
+ * @param {string} filename
+ * @param {string} mimeType
  */
 export const downloadAndSaveFile = async (dataUrl, filename, mimeType = 'image/png') => {
-  // Add to recent files regardless of platform
-  addRecentFile({
-    name: filename,
-    dataUrl: dataUrl,
-    type: mimeType
-  });
+  // Track in recent files regardless of platform
+  addRecentFile({ name: filename, dataUrl, type: mimeType });
 
   if (Capacitor.isNativePlatform()) {
     try {
-      showWebToast('Procesando guardado...');
-      
-      // For native, we need base64 data without the metadata prefix
+      showWebToast('Guardando imagen…');
+
+      // Normalise to base64
       let base64Data = dataUrl;
-      if (dataUrl.startsWith('data:')) {
+      if (dataUrl.startsWith('blob:')) {
+        base64Data = await blobUrlToBase64(dataUrl);
+      } else if (dataUrl.startsWith('data:')) {
         base64Data = dataUrl.split(',')[1];
-      } else if (dataUrl.startsWith('blob:')) {
-        // We need to convert Blob to base64
-        const response = await fetch(dataUrl);
-        const blob = await response.blob();
-        base64Data = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onloadend = () => resolve(reader.result.split(',')[1]);
-          reader.onerror = reject;
-          reader.readAsDataURL(blob);
-        });
       }
 
-      // Try saving to Documents, fallback to Data if permission denied
-      let result;
+      // Try Pictures/Paimon (visible in Gallery), fallback to Cache
+      let saveDir   = Directory.External;
+      let savePath  = `Pictures/Paimon/${filename}`;
+      let savedOk   = false;
+
       try {
-        result = await Filesystem.writeFile({
-          path: `Paimon/${filename}`,
+        await Filesystem.writeFile({
+          path: savePath,
           data: base64Data,
-          directory: Directory.Documents,
-          recursive: true
+          directory: saveDir,
+          recursive: true,
         });
-      } catch (err) {
-        // Fallback to cache/data directory if Documents is blocked by scoped storage
-        result = await Filesystem.writeFile({
-          path: filename,
-          data: base64Data,
-          directory: Directory.Cache
-        });
+        savedOk = true;
+      } catch {
+        // Scoped-storage fallback: use Documents then Cache
+        try {
+          savePath = `Paimon/${filename}`;
+          await Filesystem.writeFile({
+            path: savePath,
+            data: base64Data,
+            directory: Directory.Documents,
+            recursive: true,
+          });
+          savedOk = true;
+        } catch {
+          await Filesystem.writeFile({
+            path: filename,
+            data: base64Data,
+            directory: Directory.Cache,
+          });
+          savedOk = true;
+        }
       }
 
-      // Show native toast & web toast
-      showWebToast(`¡Imagen guardada! (${filename})`);
-      await Toast.show({
-        text: `¡Guardado exitosamente!`,
-        duration: 'long'
-      }).catch(() => {});
-      
-      // Optionally show a local notification
-      try {
-        await LocalNotifications.requestPermissions();
-        await LocalNotifications.schedule({
-          notifications: [
-            {
-              title: 'Imagen Guardada',
-              body: `Tu archivo se guardó exitosamente. Toca para ver.`,
-              id: Math.floor(Date.now() / 1000) % 2147483647,
-              schedule: { at: new Date(Date.now() + 1000) }
-            }
-          ]
-        });
-      } catch (err) {
-        console.log('Local Notifications failed', err);
+      if (savedOk) {
+        showWebToast(`¡Guardado! ${filename}`);
+        // Native toast
+        await Toast.show({ text: `Imagen guardada: ${filename}`, duration: 'long' }).catch(() => {});
+        // System notification with action
+        await scheduleFileNotification(filename);
       }
-
     } catch (e) {
-      console.error('Native save error', e);
-      showWebToast(`Error al guardar: ${e.message}`);
+      console.error('Native save error:', e);
+      showWebToast(`Error al guardar: ${e.message ?? 'desconocido'}`);
     }
   } else {
-    // Web fallback
-    showWebToast('Descargando archivo...');
+    // Browser download
+    showWebToast(`Descargando ${filename}…`);
     const link = document.createElement('a');
-    link.href = dataUrl;
+    link.href     = dataUrl;
     link.download = filename;
     document.body.appendChild(link);
     link.click();
@@ -108,46 +183,36 @@ export const downloadAndSaveFile = async (dataUrl, filename, mimeType = 'image/p
   }
 };
 
-/**
- * Helper to share a file natively or via web.
- */
+// ─── Share helper ─────────────────────────────────────────────────────────────
 export const shareFile = async (dataUrl, filename) => {
   if (Capacitor.isNativePlatform()) {
     try {
       let base64Data = dataUrl;
-      if (dataUrl.startsWith('data:')) {
-        base64Data = dataUrl.split(',')[1];
-      }
-      
-      // Temporarily write to Cache directory for sharing
+      if (dataUrl.startsWith('data:')) base64Data = dataUrl.split(',')[1];
+
       const result = await Filesystem.writeFile({
         path: filename,
         data: base64Data,
-        directory: Directory.Cache
+        directory: Directory.Cache,
       });
-      
+
       await Share.share({
-        title: 'Compartir imagen',
+        title: filename,
         url: result.uri,
         dialogTitle: 'Compartir imagen',
       });
     } catch (e) {
-      console.error('Error sharing natively', e);
+      console.error('Share error:', e);
+      showWebToast('No se pudo compartir el archivo.');
     }
-  } else {
-    // Web Share API fallback if supported
-    if (navigator.share) {
-      try {
-        const response = await fetch(dataUrl);
-        const blob = await response.blob();
-        const file = new File([blob], filename, { type: blob.type });
-        await navigator.share({
-          title: 'Compartir imagen',
-          files: [file]
-        });
-      } catch (e) {
-        console.error('Web share error', e);
-      }
+  } else if (navigator.share) {
+    try {
+      const response = await fetch(dataUrl);
+      const blob = await response.blob();
+      const file = new File([blob], filename, { type: blob.type });
+      await navigator.share({ title: filename, files: [file] });
+    } catch (e) {
+      console.error('Web share error:', e);
     }
   }
 };
