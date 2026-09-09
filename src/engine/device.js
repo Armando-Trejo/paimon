@@ -1,0 +1,93 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// src/engine/device.js
+// Detección de capacidades del dispositivo para elegir el mejor backend de IA.
+// Prioriza WebGPU (3–8× más rápido) con fallback automático a WASM (CPU).
+// Reutilizable por todas las herramientas (Magic Eraser, Upscaler, etc.).
+// ─────────────────────────────────────────────────────────────────────────────
+
+let _cached = null;
+
+/**
+ * Detecta el mejor backend disponible.
+ * WebGPU requiere Android 12+ / Chrome 121+ con GPU compatible, o desktop moderno.
+ * @returns {Promise<{device:'webgpu'|'wasm', webgpu:boolean, deviceMemoryGB:number, isMobile:boolean, lowEnd:boolean}>}
+ */
+export async function detectBackend() {
+  if (_cached) return _cached;
+
+  let webgpu = false;
+  try {
+    if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
+      const adapter = await navigator.gpu.requestAdapter();
+      webgpu = !!adapter;
+    }
+  } catch {
+    webgpu = false;
+  }
+
+  // deviceMemory (Device Memory API) solo lo expone Chrome y redondea a
+  // potencias de 2; hardwareConcurrency está en todas partes. Se combinan
+  // porque ninguno basta solo para distinguir gama baja de gama media.
+  const deviceMemoryGB = (typeof navigator !== 'undefined' && navigator.deviceMemory) || 4;
+  const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+  const isMobile =
+    typeof navigator !== 'undefined' &&
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+
+  _cached = {
+    device: webgpu ? 'webgpu' : 'wasm',
+    webgpu,
+    deviceMemoryGB,
+    cores,
+    isMobile,
+    // Gama baja: sin GPU y con poca CPU/RAM. Se le sirven los pesos más
+    // pequeños disponibles aunque pierda algo de precisión.
+    lowEnd: !webgpu && (cores <= 4 || deviceMemoryGB <= 3),
+  };
+  return _cached;
+}
+
+/**
+ * Elige la precisión (dtype) con la que descargar y ejecutar un modelo.
+ *
+ * Antes esta función devolvía 'fp16' para todo. El motivo era correcto pero se
+ * generalizó de más: los repos BiRefNet no publican `model_quantized.onnx`, así
+ * que pedir 'q8' daba 404 y el fallback bajaba el fp32 —hasta 928 MB— en el
+ * dispositivo más lento. Pero otros repos SÍ publican variantes cuantizadas
+ * (Xenova/modnet tiene `model_quantized.onnx` de 6,3 MB frente a 12,4 MB en
+ * fp16), y forzar fp16 desperdiciaba la mitad del peso en el modelo pensado
+ * precisamente para el móvil.
+ *
+ * Ahora cada modelo declara en su catálogo qué dtypes existen REALMENTE en su
+ * repo (`dtypes`, verificado contra la API de Hugging Face) y aquí se elige el
+ * más adecuado al dispositivo. Sin adivinar: si no está declarado, no se pide.
+ *
+ * @param {{webgpu:boolean, lowEnd:boolean, isMobile:boolean}} backend
+ * @param {{dtypes?: string[]}} [modelCfg]  entrada del catálogo del modelo
+ * @returns {string} dtype a pedir a Transformers.js
+ */
+export function pickDtype(backend, modelCfg = {}) {
+  const available = modelCfg.dtypes?.length ? modelCfg.dtypes : ['fp16'];
+  const has = (d) => available.includes(d);
+
+  // Con GPU la aritmética fp16 es nativa y la cuantización no acelera: se
+  // prefiere fp16 por calidad. fp32 solo si el repo no publica nada mejor.
+  if (backend.webgpu) {
+    if (has('fp16')) return 'fp16';
+    if (has('q4f16')) return 'q4f16';
+    return has('fp32') ? 'fp32' : available[0];
+  }
+
+  // Sin GPU manda el peso de descarga y la RAM. En gama baja se baja todo lo
+  // que el repo permita; en el resto se acepta un intermedio.
+  const order = backend.lowEnd
+    ? ['quantized', 'uint8', 'q4f16', 'q4', 'int8', 'bnb4', 'fp16', 'fp32']
+    : ['q4f16', 'quantized', 'uint8', 'fp16', 'q4', 'int8', 'bnb4', 'fp32'];
+
+  return order.find(has) ?? available[0];
+}
+
+/** Permite re-evaluar (p. ej. tras cambiar de pestaña o dispositivo). */
+export function resetBackendCache() {
+  _cached = null;
+}

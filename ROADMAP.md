@@ -1,0 +1,370 @@
+# Paimon Design Assistant — Roadmap Estratégico de Desarrollo
+
+**Versión del documento:** 1.0 · Julio 2026
+**Producto:** Paimon Design Assistant (`com.maindsoft.paimon`)
+**Estado actual:** v1.5 (React 19 + Vite + Capacitor + Electron)
+**Restricción rectora:** 100% local y gratis. Sin servidores, sin APIs de pago, sin subir imágenes del usuario a la nube.
+**Plataforma prioritaria:** Android (móvil). Windows/Web se mantienen con paridad pero optimizamos para móvil primero.
+
+---
+
+## 1. Resumen ejecutivo
+
+Paimon ya es un producto funcional y multiplataforma con cuatro herramientas (Magic Eraser, Vectorizer, Upscaler, Converter) que corren enteramente en el dispositivo. La base es sólida. Este roadmap propone llevarlo del estado "app que funciona" al estado "herramienta que un diseñador usa a diario", en cuatro frentes: **calidad de modelos**, **velocidad**, **experiencia de uso** y **funciones nuevas**.
+
+Hay tres hallazgos que condicionan todo lo demás y deben resolverse primero:
+
+1. **Riesgo de licencia (crítico).** El modelo de recorte actual (RMBG-1.4) y su sucesor RMBG-2.0 tienen licencia **no comercial** (CC BY-NC). Si Paimon algún día se monetiza —o incluso si se distribuye ampliamente— esto es un problema legal. La solución es además una mejora de calidad: migrar a **BiRefNet**, que permite uso comercial, es gratis y da mejores resultados en pelo y bordes.
+
+2. **WebGPU ya es viable en Android (2026).** Chrome 121+ sobre Android 12+ con GPU Qualcomm/ARM soporta WebGPU, y Transformers.js v3 permite `device: 'webgpu'`. Esto significa **3–8× de aceleración** en el mismo modelo, sin cambiar de servidor ni de plataforma. Es la mejora de velocidad de mayor impacto disponible.
+
+3. **Incoherencia técnica en el Vectorizer.** El Dashboard anuncia "VTracer WASM" pero el código usa `imagetracerjs` (JS puro, más lento y de menor calidad). Hay que alinear promesa y realidad migrando a VTracer real (Rust/WASM).
+
+El plan se organiza en **5 fases** priorizadas por impacto/esfuerzo, pensadas para ejecutarse de forma incremental sin romper lo que ya funciona.
+
+---
+
+## 2. Diagnóstico del estado actual
+
+### 2.1 Arquitectura (lo que ya está bien)
+
+- **Un solo código React** empaquetado para Web (PWA), Android (Capacitor 8) y Windows (Electron 42). Esto es correcto y hay que preservarlo.
+- **Cómputo 100% en cliente** vía `import()` dinámico de los modelos (carga diferida). El WASM de ONNX Runtime (~23 MB) solo se trae cuando se usa el Magic Eraser.
+- **Navegación por estado** (`activeTool`) en lugar de router: simple y suficiente para 4 herramientas, pero será un límite al escalar (ver Fase 4).
+- **Persistencia** en `localStorage` (tema, contador de stats, archivos recientes) y guardado nativo vía Capacitor Filesystem + Share.
+
+### 2.2 Problemas y deudas técnicas detectadas
+
+| # | Área | Problema | Severidad |
+|---|------|----------|-----------|
+| 1 | Modelos | RMBG-1.4 / RMBG-2.0 son licencia **no comercial** | Crítica |
+| 2 | Velocidad | No se usa WebGPU; todo corre en WASM CPU (lento en móvil) | Alta |
+| 3 | Vectorizer | Dashboard dice "VTracer WASM" pero usa `imagetracerjs` | Media |
+| 4 | Modelos | Los modelos se re-descargan; caché no garantizada en WebView Android | Alta |
+| 5 | Magic Eraser | El editor de pincel trabaja a resolución completa sin optimización → lag en móvil con imágenes grandes | Media |
+| 6 | Escalabilidad | Navegación por estado y componentes monolíticos (MagicEraser.jsx ~550 líneas) dificultan añadir herramientas | Media |
+| 7 | UX | Sin gestión de proyectos/lienzo; cada herramienta es una isla, no se puede encadenar (recortar → escalar → exportar) | Media |
+| 8 | Bundle | `index.js` de ~1.7 MB + WASM ~23 MB; primer arranque pesado | Media |
+| 9 | Calidad | Sin post-proceso de bordes (matting/feather) tras el recorte IA | Media |
+| 10 | Offline real | Depende de descargar modelos de HuggingFace en primer uso; sin conexión no funciona la primera vez | Media |
+
+---
+
+## 3. Estrategia de modelos de IA (100% local y gratis)
+
+Esta es la sección de mayor valor. Todos los modelos propuestos son gratuitos, ejecutables en el dispositivo vía ONNX Runtime Web / Transformers.js / TensorFlow.js, y **compatibles con uso comercial** (salvo donde se indique), lo que elimina el riesgo legal actual.
+
+### 3.1 Eliminación de fondos (Magic Eraser)
+
+| Modelo | Licencia | Tamaño aprox. | Fuerte en | Rol propuesto |
+|--------|----------|---------------|-----------|---------------|
+| **BiRefNet General-Lite** | MIT (comercial OK) | ~/ligero | Uso general, rápido | **Nuevo modelo "Rápido" móvil** (reemplaza RMBG-1.4) |
+| **BiRefNet Matting** | MIT (comercial OK) | Medio | Pelo, semitransparencias (alpha continuo) | **Nuevo modelo "Alta Calidad"** |
+| **BiRefNet General-Lite-2K** | MIT | Mayor | Imágenes de alta resolución (hasta 2560×1440) | Opción "Máx. Detalle" en desktop |
+| RMBG-1.4 (actual) | CC BY-NC ❌ | ~30 MB | — | **Retirar** por licencia |
+| RMBG-2.0 | Source-available NC ❌ | ~ | Mejora sobre 1.4 | Descartar por licencia |
+| ISNet FP16 (`@imgly`) | — | ~80 MB | Actual "Alta Calidad" | Mantener como fallback hasta migrar |
+
+**Recomendación:** migrar el Magic Eraser a **BiRefNet** en dos niveles — *General-Lite* (rápido, móvil) y *Matting* (calidad, pelo). Esto mejora calidad **y** resuelve la licencia de golpe. BiRefNet es la arquitectura sobre la que se construyó RMBG-2.0, así que se obtiene una calidad equivalente o superior sin la restricción comercial.
+
+**Mejora de calidad de bordes (independiente del modelo):** añadir un paso de post-proceso de *alpha matting* / *edge feathering* sobre la máscara (guided filter o un pase de blur+threshold en el canal alfa). Convierte bordes "recortados con tijera" en transiciones suaves, que es lo que separa un recorte amateur de uno profesional.
+
+### 3.2 Escalado / Super-resolución (Upscaler)
+
+| Modelo | Motor | Notas |
+|--------|-------|-------|
+| **Real-ESRGAN (x2/x4)** vía WebGPU | TF.js / ONNX Web | Estándar de facto; maneja degradaciones reales (JPEG, ruido). `web-realesrgan` demuestra WebGPU+WebGL en navegador |
+| **Real-CUGAN** | TF.js WebGPU | Excelente para ilustración/anime; complemento a ESRGAN para foto |
+| Swin2SR (actual) | UpscalerJS | Mantener, pero mover a WebGPU cuando sea posible |
+
+**Recomendación:** mantener UpscalerJS como capa de alto nivel, pero priorizar el *backend WebGPU* y añadir **Real-ESRGAN** como modelo por defecto de foto real. Clave en móvil: **procesar por tiles (mosaicos)** para no agotar la memoria GPU/RAM del teléfono con imágenes grandes.
+
+### 3.3 Vectorización (Vectorizer)
+
+**Migrar de `imagetracerjs` a VTracer (Rust compilado a WASM).** VTracer produce curvas Bézier reales y mucho mejor calidad en logos e ilustraciones, y es lo que el Dashboard ya promete. Alinea el producto con su propio marketing y sube la calidad notablemente. Mantener los presets actuales (logo/ilustración/foto) como capa de configuración encima.
+
+### 3.4 Motor de ejecución: WebGPU con fallback
+
+Implementar **detección de capacidades** y una cascada:
+
+```
+¿WebGPU disponible (Android 12+/Chrome 121+, GPU compatible)?
+   → sí:  device: 'webgpu'   (3–8× más rápido)
+   → no:  WASM SIMD + multihilo (fallback actual)
+```
+
+Transformers.js v3 ya soporta `device: 'webgpu'`. Esto es transparente para el usuario y da la mayor ganancia de velocidad del roadmap sin coste de infraestructura.
+
+---
+
+## 4. Roadmap por fases
+
+Cada fase es entregable de forma independiente. El orden está optimizado por impacto sobre esfuerzo y por prioridad Android.
+
+### Fase 0 — Higiene y cimientos (1–2 semanas)
+*Objetivo: quitar riesgos y preparar el terreno. Poco visible, alto valor.*
+
+- Resolver la **licencia**: retirar RMBG, integrar BiRefNet General-Lite como modelo por defecto.
+- Corregir la **incoherencia del Vectorizer** (migrar a VTracer WASM real).
+- Garantizar **caché de modelos** persistente en Android: guardar los pesos ONNX en el sistema de archivos vía Capacitor tras la primera descarga, para que el segundo uso sea offline e instantáneo.
+- Refactor ligero: extraer la lógica de IA de los componentes a un módulo `src/engine/` (un "servicio" por herramienta), separando UI de cómputo. Facilita todo lo que viene.
+
+### Fase 1 — Velocidad (2–3 semanas)
+*Objetivo: que en un teléfono de gama media todo se sienta rápido.*
+
+- **WebGPU + fallback WASM** con detección de capacidades (mayor ganancia individual).
+- **Procesado por tiles** en Upscaler y en modelos de recorte de alta resolución, para no reventar la RAM del móvil.
+- **Auto-compresión inteligente** ya existe (`compressImageIfNeeded`); afinarla por modelo y por dispositivo (detectar RAM disponible).
+- **Web Workers**: mover el cómputo pesado fuera del hilo principal para que la UI no se congele durante el procesado.
+- Optimizar el **bundle**: code-splitting más agresivo, precarga del WASM solo al entrar a una herramienta que lo use.
+
+### Fase 2 — Calidad de resultados (2–3 semanas)
+*Objetivo: que el output se vea profesional.*
+
+- **BiRefNet Matting** como modo de alta calidad para pelo y bordes finos.
+- **Post-proceso de alpha matting / feathering** sobre la máscara.
+- **Real-ESRGAN** por defecto en Upscaler de foto; Real-CUGAN para ilustración.
+- **Detección automática de tipo de imagen** (foto vs logo vs ilustración) para sugerir el mejor modelo/preset sin que el usuario decida.
+
+### Fase 3 — Interfaz, UX y adaptabilidad (3–4 semanas)
+*Objetivo: interfaz que se sienta premium y funcione perfecto en cualquier pantalla.*
+
+- **Sistema de diseño consistente**: tokens de color/espaciado/tipografía centralizados (ya hay variables CSS; formalizarlas). Mantener la estética "brutalista/neón" pero pulir jerarquía y accesibilidad (contraste, tamaños táctiles ≥44px).
+- **Editor de canvas mejorado en móvil**: zoom y paneo con gestos (pinch/drag), pincel a presión, mini-mapa. Trabajar la máscara a resolución reducida y aplicar a resolución completa solo al exportar (rendimiento).
+- **Estados de carga informativos** (ya existen fases de progreso; extenderlas a todas las herramientas con tiempos estimados).
+- **Onboarding** breve la primera vez y tooltips contextuales.
+- **Modo offline visible**: indicador de "modelos descargados / listos offline".
+- **Haptics y feedback nativo** en Android (vibración sutil al completar).
+
+### Fase 4 — Escalabilidad del producto (4–6 semanas)
+*Objetivo: convertir 4 herramientas aisladas en un flujo de trabajo.*
+
+- **Router real** (React Router) y arquitectura de plugins para herramientas: añadir una herramienta nueva debe ser registrar un módulo, no editar `App.jsx`.
+- **Lienzo/proyecto encadenable**: el resultado de una herramienta alimenta a la siguiente (recortar → escalar → convertir → exportar) sin re-subir la imagen.
+- **Procesamiento por lotes (batch)**: aplicar la misma operación a varias imágenes — imprescindible para un diseñador con trabajo de volumen.
+- **Historial de proyectos** persistente (ampliar `recentFiles` a proyectos con miniaturas y metadatos).
+- **Biblioteca de assets** local: guardar recortes, logos vectorizados y plantillas reutilizables.
+
+### Fase 5 — Funciones para diseñadores (continuo)
+*Objetivo: features que un profesional del diseño pide conforme lo usa. Priorizar según feedback real.*
+
+Candidatas ordenadas por valor típico para diseño:
+
+- **Reemplazo de fondo** (color sólido, degradado, imagen, o fondos generados) tras el recorte.
+- **Sombras y contornos automáticos** para productos recortados (e-commerce).
+- **Plantillas y tamaños predefinidos** (redes sociales, marketplaces, print) con exportación a medida.
+- **Editor de texto/tipografía** sobre la imagen para composiciones rápidas.
+- **Paletas de color**: extracción de paleta desde una imagen, generador de armonías.
+- **Recorte inteligente por selección** (SAM / segmentación por clic para elegir qué conservar).
+- **Eliminación de objetos** (inpainting local con modelo ligero).
+- **Compresión/optimización para web** con comparador de peso antes/después.
+- **Exportación multi-formato en un clic** (varios tamaños/formatos a la vez).
+- **Marcas de agua** y branding por lotes.
+
+---
+
+## 5. Priorización visual (impacto vs esfuerzo)
+
+| Iniciativa | Impacto | Esfuerzo | Cuándo |
+|------------|:-------:|:--------:|--------|
+| Migrar a BiRefNet (licencia + calidad) | 🔴 Alto | 🟢 Bajo | Fase 0 |
+| Caché de modelos offline en Android | 🔴 Alto | 🟢 Bajo | Fase 0 |
+| VTracer WASM real | 🟡 Medio | 🟢 Bajo | Fase 0 |
+| WebGPU + fallback | 🔴 Alto | 🟡 Medio | Fase 1 |
+| Procesado por tiles (móvil) | 🔴 Alto | 🟡 Medio | Fase 1 |
+| Post-proceso de bordes (matting) | 🟡 Medio | 🟢 Bajo | Fase 2 |
+| Real-ESRGAN upscaler | 🟡 Medio | 🟡 Medio | Fase 2 |
+| Editor canvas con gestos móvil | 🔴 Alto | 🟡 Medio | Fase 3 |
+| Router + arquitectura de plugins | 🟡 Medio | 🟡 Medio | Fase 4 |
+| Flujo encadenable + batch | 🔴 Alto | 🔴 Alto | Fase 4 |
+| Reemplazo de fondo | 🔴 Alto | 🟡 Medio | Fase 5 |
+| Recorte inteligente (SAM) | 🟡 Medio | 🔴 Alto | Fase 5 |
+
+**Regla de oro:** empezar por lo que está en la esquina "alto impacto / bajo esfuerzo" (Fase 0). Son mejoras que el usuario nota de inmediato y que reducen riesgo, con poco código.
+
+---
+
+## 6. Métricas de éxito
+
+Para saber si el desarrollo va bien, medir (de forma local y anónima, respetando la privacidad):
+
+- **Tiempo de procesado** por herramienta en gama media Android (objetivo: recorte < 4 s con WebGPU).
+- **Tasa de segundo uso offline** (¿la caché de modelos funciona?).
+- **Calidad percibida**: comparación antes/después con y sin post-proceso de bordes.
+- **Retención**: uso de la función de proyectos recientes / encadenado.
+- **Peso de exportación** vs original en el Converter.
+
+---
+
+## 7. Riesgos y mitigaciones
+
+| Riesgo | Mitigación |
+|--------|-----------|
+| WebGPU no disponible en teléfonos antiguos (< Android 12) | Fallback WASM SIMD automático; nunca dependemos solo de WebGPU |
+| Memoria insuficiente en móvil con imágenes grandes | Auto-compresión + procesado por tiles + límites por dispositivo |
+| Modelos grandes ralentizan el primer arranque | Descarga diferida + caché persistente + indicador de "listo offline" |
+| Licencias no comerciales ocultas en nuevos modelos | Checklist de licencia obligatorio antes de integrar cualquier modelo (solo MIT/Apache/BSD para uso comercial) |
+| Complejidad creciente del código | Refactor a `src/engine/` + arquitectura de plugins antes de añadir muchas features |
+
+---
+
+## 8. Próximo paso recomendado
+
+Arrancar la **Fase 0** con la migración a **BiRefNet** en el Magic Eraser, porque resuelve el riesgo de licencia y sube la calidad a la vez, con poco código. Es el mejor punto de entrada: bajo esfuerzo, alto impacto, y deja el terreno listo para WebGPU en la Fase 1.
+
+Cuando quieras, puedo:
+1. Implementar la migración a BiRefNet en `MagicEraser.jsx` (código listo para probar).
+2. Montar la detección de WebGPU con fallback como módulo reutilizable.
+3. Arreglar el Vectorizer con VTracer WASM.
+
+---
+
+## Fuentes
+
+- [briaai/RMBG-2.0 — Hugging Face](https://huggingface.co/briaai/RMBG-2.0)
+- [briaai/RMBG-1.4 — Hugging Face](https://huggingface.co/briaai/RMBG-1.4)
+- [BiRefNet — fal.ai (uso comercial permitido)](https://fal.ai/models/fal-ai/birefnet)
+- [BiRefNet_Lite — ComfyAI docs](https://comfyai.run/documentation/BiRefNet_Lite)
+- [Transformers.js v3: WebGPU Support — Hugging Face Blog](https://huggingface.co/blog/transformersjs-v3)
+- [Running models on WebGPU — Transformers.js docs](https://huggingface.co/docs/transformers.js/guides/webgpu)
+- [WebGPU is now supported in major browsers — web.dev](https://web.dev/blog/webgpu-supported-major-browsers)
+- [web-realesrgan (Real-ESRGAN/Real-CUGAN en navegador, WebGPU/WebGL)](https://github.com/xororz/web-realesrgan)
+- [Real-ESRGAN — repositorio oficial](https://github.com/xinntao/Real-ESRGAN)
+- [addyosmani/bg-remove (Transformers.js client-side)](https://github.com/addyosmani/bg-remove)
+
+---
+
+## 9. Registro de progreso (implementación)
+
+### ✅ Fase 0 — Higiene y cimientos (completada)
+- **Capa de motor `src/engine/`** creada, separando cómputo de UI:
+  - `device.js` — detección WebGPU/WASM + selección de precisión (dtype).
+  - `backgroundRemoval.js` — servicio BiRefNet (MIT) con WebGPU+fallback, caché de modelos, warm-up y post-proceso de bordes (feathering).
+  - `vectorize.js` — motor de vectorización con preprocesado (downscale), SVG con viewBox responsive y arquitectura lista para VTracer (`@vite-ignore`, desactivado por defecto).
+  - `modelCache.js` — almacenamiento persistente, estado de caché y precarga offline.
+- **Magic Eraser** migrado de RMBG-1.4 (no comercial) a **BiRefNet** (MIT): resuelve el riesgo de licencia y mejora bordes. Toggle de suavizado + panel de disponibilidad offline.
+- **Vectorizer** refactorizado al motor; descripción del Dashboard corregida (honesta).
+
+### ✅ Fase 1 — Velocidad (completada)
+- `upscale.js` — motor unificado ESRGAN + Swin2SR:
+  - **Tiling adaptativo**: tamaño de tile según memoria/GPU del dispositivo (evita OOM en móvil).
+  - **WebGPU para Swin2SR** con fallback automático a WASM.
+  - Caché de instancias/pipelines + almacenamiento persistente.
+- **Web Worker de vectorización**: imagetracerjs (100% síncrono) movido a un hilo aparte con `vectorize.worker.js` → la UI ya no se congela al trazar. Fallback automático al hilo principal si el worker falla.
+
+### ✅ Fase 5 — Adelanto: Reemplazo de fondo
+- Magic Eraser ahora permite **sustituir el fondo** por transparente o color (muestras + selector personalizado), con previsualización en vivo y compositado en la descarga. Pura lógica de canvas, sin dependencias nuevas.
+
+### Notas de verificación
+- Todos los archivos validados con esbuild (sintaxis + JSX correctos).
+- El `vite build` completo debe ejecutarse en Windows (el entorno de desarrollo de Claude es Linux y faltan los binarios nativos de rolldown para esa plataforma).
+- Recomendado: `npm run build` + prueba en un teléfono real antes de continuar con Fase 3–4 (rediseño UI, router, batch), que se benefician de feedback de uso.
+
+### ✅ Fase 3 — Interfaz (v1.6, no registrada hasta ahora)
+- **Shell nuevo**: `BottomNav` con FAB, hoja inferior (`Sheet`) con arrastre para cerrar, pantalla `Settings`, pantalla `RecentFiles`, `ErrorBoundary`, `UploadArea`/`ChipGroup`/`ToolCard` compartidos.
+- Splash 3,4 s → 1,2 s. Botón atrás nativo. `abort.js` para cancelar procesos en curso.
+- Code-splitting por herramienta; alias de ONNX Runtime en `vite.config.js` (evitaba duplicar 23,5 MB en el build).
+
+---
+
+## 10. Iteración de diseño y modelos (sesión de septiembre 2026)
+
+Trabajo hecho con las skills `impeccable`, `emil-design-eng` y `taste-skill`, y con los
+modelos verificados uno a uno contra la API pública de Hugging Face
+(`/api/models/<repo>/tree/main`) — nunca estimados.
+
+### Modelos: catálogo nuevo
+
+| Rol | Antes | Ahora | Peso real | Licencia |
+|---|---|---|---|---|
+| Recorte «Alta Calidad» | BiRefNet completo | **BEN2** (`onnx-community/BEN2-ONNX`) | 467 → **209 MB** | MIT |
+| Recorte «Rápido» | BiRefNet Lite | BiRefNet Lite (sin cambio) | 109 MB | MIT |
+| Recorte «Retrato» | MODNet fp16 | MODNet, **dtype por dispositivo** | 12,4 → **6,3 MB** sin GPU | Apache-2.0 |
+| Upscaler por defecto | ESRGAN (UpscalerJS/TFJS) | **Swin2SR 2×** | 3,9 MB de pesos, **−1,09 MB de bundle** | Apache-2.0 |
+| Upscaler máximo | Swin2SR 4× | Swin2SR 4× (dtype por dispositivo) | 14,5–27 MB | Apache-2.0 |
+| **Selección por toque** | — | **SlimSAM** (`Xenova/slimsam-77-uniform`) | ~13 MB | Apache-2.0 |
+
+Decisiones de fondo:
+
+- **`pickDtype` dejó de devolver fp16 para todo.** Cada modelo declara en el
+  catálogo los dtypes que su repo publica REALMENTE, y el motor elige según GPU,
+  núcleos y RAM. El fp16 global venía de que BiRefNet no publica
+  `model_quantized.onnx` — cierto para BiRefNet, falso para MODNet, que sí lo
+  tiene a 6,3 MB. Se estaba desperdiciando la mitad del peso en el modelo
+  pensado justo para el móvil más lento.
+- **El recorte pasó al pipeline `background-removal` de Transformers.js v4.**
+  Antes cada modelo declaraba a mano el tensor de entrada, el de salida y si
+  necesitaba sigmoid, porque BiRefNet y MODNet no coinciden. Añadir un modelo es
+  ahora una línea de catálogo.
+- **`dispose()` en los motores.** Transformers.js lo exige para soltar la sesión
+  ONNX; sin él, alternar entre los tres modelos de recorte dejaba tres grafos
+  vivos en memoria y en móvil terminaba en OOM.
+- **TensorFlow.js fuera del proyecto** (`upscaler`, `@upscalerjs/default-model`,
+  `@tensorflow/tfjs`): 1,09 MB de JS que pagaba casi todo el mundo, porque el
+  modelo que lo arrastraba era el que venía seleccionado por defecto.
+- **SlimSAM cifra la imagen una sola vez.** El coste está en el encoder, no en
+  el decoder: los embeddings se calculan al entrar en el modo y cada toque solo
+  pasa por el decoder. Recalcular por toque haría la interacción inusable. Esto
+  cubre «recorte inteligente por selección» de la Fase 5, que el roadmap
+  marcaba como esfuerzo alto.
+
+### Diseño: refinar la identidad y subir la expresión
+
+- **Jerarquía en la rejilla.** Cuatro tarjetas iguales en 2×2 afirmaban que las
+  cuatro herramientas valen lo mismo. Ahora es un bento: hero a fila completa
+  (Magic Eraser), dos medianas, y el conversor como barra baja. En escritorio,
+  molinillo de 3 columnas en lugar de 4 iguales.
+- **Un solo título por pantalla.** Cada vista mostraba su nombre dos veces
+  («Atrás · Ajustes» y debajo «Ajustes»). Patrón de título grande: grande en el
+  contenido, y en la barra solo cuando ese titular sale con el scroll,
+  detectado con `IntersectionObserver` (sin trabajo por frame).
+- **Se acabó el espacio muerto.** El área de subida medía 240px fijos y dejaba
+  ~500px vacíos con la acción principal fuera del alcance del pulgar. Ahora
+  crece con la pantalla (`clamp(240px, 44dvh, 420px)`), va centrada en el
+  espacio libre, y debajo aparece **«seguir con un trabajo reciente»**: la tira
+  de últimos archivos, reabiertos a resolución completa. Es el primer paso real
+  del flujo encadenado de la Fase 4 — antes, recortar y después escalar
+  obligaba a salir a la galería y volver a subir el archivo.
+- **Ajustes en lista agrupada** con separadores, no una tarjeta por fila (cinco
+  ajustes leían como cinco módulos sin relación, al doble de alto).
+- **Motion con dos papeles** en lugar de la misma entrada en todo: `rise` para
+  la pantalla (con desenfoque que se resuelve) y `settle` escalonado a 30 ms
+  para las piezas de una rejilla.
+- **Curva de easing sin rebote**: `--ease-spring` sobrepasaba a 1,4 y rebotaba
+  en cada pulsación. Ahora exponencial ease-out.
+- **Barras de progreso por `transform: scaleX`** en vez de `width`: animaban
+  layout en cada frame justamente mientras el hilo principal está ocupado con
+  el modelo.
+- **Superficies del navegador tematizadas**: `::selection` (salía en el azul del
+  sistema), `caret-color`, `tabular-nums` en los datos, `text-wrap: balance`.
+- Baselines alineadas entre tarjetas contiguas (descripciones a 2 líneas fijas).
+
+### Higiene
+
+- **`npm run lint`: 2.278 → 0 errores.** 2.274 venían de lintear los bundles
+  minificados que `cap sync` copia a `android/app/src/main/assets/`; ESLint solo
+  ignoraba `dist`. Los 4 reales quedaban enterrados. Los 4 (más 1 nuevo) están
+  arreglados de fondo, no silenciados.
+- **Versión unificada en 1.6.0.** `Settings.jsx` la llevaba a mano y decía
+  1.5.0 con la APK publicada como 1.6; ahora se inyecta desde `package.json` en
+  tiempo de build.
+
+### Pendiente
+
+- **VTracer WASM** en el Vectorizer (sigue en `imagetracerjs`).
+- **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y
+  tamaño razonable; Swin2SR cubre el caso por ahora.
+- **Fase 4 completa**: router, encadenado entre herramientas más allá de
+  reabrir un reciente, y procesado por lotes.
+- **Gestos en el editor** (pinch-zoom, paneo) y haptics.
+- Probar BEN2 y SlimSAM **en un teléfono real**: verificados por API y build,
+  no en dispositivo.
+
+---
+
+### ✅ Fase 2 — Calidad (en progreso)
+- **Detección automática de tipo de imagen** (`imageAnalysis.js`): clasifica foto/logo/ilustración por número de colores, saturación, detalle (gradiente) y transparencia — todo local, sin modelos.
+  - **Vectorizer**: aplica automáticamente el mejor preset al subir la imagen, con aviso «Detectado: … — preset aplicado» (el usuario puede cambiarlo).
+  - **Magic Eraser**: sugiere el modelo de recorte (Rápido/Alta Calidad) según el detalle de la imagen.
+- **Post-proceso de bordes (matting/feather)**: ya entregado en Fase 0.
+- **Pendiente Fase 2**: nuevos modelos de upscaling (Real-ESRGAN/Real-CUGAN) — requieren verificar el modelo y probar en dispositivo antes de integrarlos.

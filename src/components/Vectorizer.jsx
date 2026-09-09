@@ -1,14 +1,17 @@
-import React, { useState, useRef } from 'react';
-import { Upload, Download, Settings2, Trash2, Loader2, AlertTriangle, Layers } from 'lucide-react';
+import { useState, useRef, useEffect, useCallback } from 'react';
+import { Download, Loader2, AlertTriangle, Layers, Sparkles, Square, Palette, Camera } from 'lucide-react';
+import UploadArea from './UploadArea';
 import { downloadAndSaveFile } from '../utils/downloadHelper';
-import ImageTracer from 'imagetracerjs';
+import { vectorizeImage, getSvgStats } from '../engine/vectorize';
+import { analyzeImage, typeLabel } from '../engine/imageAnalysis';
+import { isAbortError } from '../engine/abort';
 
 const STATS_KEY = 'paimon_stats_count';
 
 const PRESETS = {
   logo: {
     label: 'Logo Simple',
-    icon: '◼',
+    Icon: Square,
     colorMode: 'monochrome',
     colors: 2,
     blurRadius: 1,
@@ -18,7 +21,7 @@ const PRESETS = {
   },
   illustration: {
     label: 'Ilustración',
-    icon: '🎨',
+    Icon: Palette,
     colorMode: 'color',
     colors: 16,
     blurRadius: 1,
@@ -28,7 +31,7 @@ const PRESETS = {
   },
   photo: {
     label: 'Fotografía',
-    icon: '📷',
+    Icon: Camera,
     colorMode: 'color',
     colors: 48,
     blurRadius: 0,
@@ -38,31 +41,15 @@ const PRESETS = {
   },
 };
 
-function getSvgStats(svgString) {
-  if (!svgString) return null;
-  const pathMatches = svgString.match(/<path/g) || [];
-  const bytes = new Blob([svgString]).size;
-  return {
-    paths: pathMatches.length,
-    size: bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`,
-  };
-}
-
-function hexToRgba(hex) {
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
-  return { r, g, b, a: 255 };
-}
-
 export default function Vectorizer() {
   const [file, setFile]                 = useState(null);
   const [previewUrl, setPreviewUrl]     = useState(null);
   const [svgContent, setSvgContent]     = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [progressText, setProgressText] = useState('');
   const [error, setError]               = useState(null);
-  const [isDragOver, setIsDragOver]     = useState(false);
   const [svgStats, setSvgStats]         = useState(null);
+  const [detected, setDetected]         = useState(null); // { type } auto-detección
 
   // Controls
   const [colorMode, setColorMode]   = useState('color');
@@ -73,19 +60,7 @@ export default function Vectorizer() {
   const [qtres, setQtres]           = useState(1);
   const [pathomit, setPathomit]     = useState(8);
 
-  const fileInputRef = useRef(null);
-
-  const handleFile = (selectedFile) => {
-    if (selectedFile && selectedFile.type.startsWith('image/')) {
-      setFile(selectedFile);
-      setPreviewUrl(URL.createObjectURL(selectedFile));
-      setSvgContent(null);
-      setSvgStats(null);
-      setError(null);
-    } else {
-      setError('FORMATO INVÁLIDO. SOLO JPG, PNG O WEBP.');
-    }
-  };
+  const abortRef     = useRef(null);   // cancela el trazado en curso
 
   const applyPreset = (key) => {
     const p = PRESETS[key];
@@ -97,79 +72,122 @@ export default function Vectorizer() {
     setPathomit(p.pathomit);
   };
 
-  const handleVectorize = () => {
+  // Revoca el object URL anterior: sin esto cada imagen cargada quedaba
+  // retenida en memoria durante toda la sesión.
+  const revokePreview = useCallback(() => {
+    setPreviewUrl((prev) => {
+      if (prev) { try { URL.revokeObjectURL(prev); } catch { /* noop */ } }
+      return null;
+    });
+  }, []);
+
+  useEffect(() => revokePreview, [revokePreview]);
+
+  const handleFile = async (selectedFile) => {
+    if (!selectedFile || !selectedFile.type.startsWith('image/')) {
+      setError('Ese archivo no es una imagen. Prueba con JPG, PNG o WEBP.');
+      return;
+    }
+    revokePreview();
+    const url = URL.createObjectURL(selectedFile);
+    setFile(selectedFile);
+    setPreviewUrl(url);
+    setSvgContent(null);
+    setSvgStats(null);
+    setError(null);
+    setDetected(null);
+
+    // Detección automática del tipo → aplica el mejor preset.
+    try {
+      const analysis = await analyzeImage(url);
+      applyPreset(analysis.suggestedPreset);
+      setDetected({ type: analysis.suggestedPreset });
+    } catch {
+      /* si falla, se quedan los valores por defecto */
+    }
+  };
+
+  const handleVectorize = async () => {
     if (!previewUrl) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const { signal } = controller;
+
     setIsProcessing(true);
     setSvgContent(null);
     setSvgStats(null);
-
-    const options = {
-      colors: colorMode === 'monochrome' ? 2 : colors,
-      blurradius: blurRadius,
-      ltres,
-      qtres,
-      pathomit,
-      pal: colorMode === 'monochrome'
-        ? [{ r: 255, g: 255, b: 255, a: 0 }, hexToRgba(monoColor)]
-        : null,
-    };
+    setError(null);
+    setProgressText('Preparando imagen…');
 
     try {
-      ImageTracer.imageToSVG(
-        previewUrl,
-        (svgString) => {
-          setSvgContent(svgString);
-          setSvgStats(getSvgStats(svgString));
-          setIsProcessing(false);
-          // Stats counter
-          const prev = parseInt(localStorage.getItem(STATS_KEY) || '0', 10);
-          localStorage.setItem(STATS_KEY, String(prev + 1));
-        },
-        options
-      );
+      const { svg } = await vectorizeImage(previewUrl, {
+        colorMode,
+        colors,
+        monoColor,
+        blurRadius,
+        ltres,
+        qtres,
+        pathomit,
+        signal,
+        onProgress: (_pct, phase) => { if (!signal.aborted && phase) setProgressText(phase); },
+      });
+
+      if (signal.aborted) return;
+      setSvgContent(svg);
+      setSvgStats(getSvgStats(svg));
+      setIsProcessing(false);
+
+      const prev = parseInt(localStorage.getItem(STATS_KEY) || '0', 10);
+      localStorage.setItem(STATS_KEY, String(prev + 1));
     } catch (err) {
+      // Cancelar no es un fallo: no se muestra banner de error.
+      if (isAbortError(err) || signal.aborted) {
+        setIsProcessing(false);
+        setProgressText('');
+        return;
+      }
       console.error(err);
       setError('Error al vectorizar. Intenta con otra imagen o ajusta los parámetros.');
       setIsProcessing(false);
     }
   };
 
-  const handleDownload = () => {
+  /** Detiene el trazado en curso (termina el worker si hace falta). */
+  const cancelProcessing = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsProcessing(false);
+    setProgressText('');
+  };
+
+  const handleDownload = async () => {
     if (!svgContent) return;
     const blob = new Blob([svgContent], { type: 'image/svg+xml' });
     const url  = URL.createObjectURL(blob);
-    downloadAndSaveFile(url, 'paimon-vector.svg', 'image/svg+xml');
+    try {
+      await downloadAndSaveFile(url, 'paimon-vector.svg', 'image/svg+xml');
+    } finally {
+      URL.revokeObjectURL(url);
+    }
   };
 
   const resetState = () => {
-    setFile(null); setPreviewUrl(null);
-    setSvgContent(null); setSvgStats(null); setError(null);
+    abortRef.current?.abort();
+    abortRef.current = null;
+    revokePreview();
+    setFile(null);
+    setSvgContent(null); setSvgStats(null); setError(null); setDetected(null);
   };
 
   return (
     <div className="tool-workspace">
       <div className="tool-workspace-header">
-        <h2>VECTORIZER</h2>
+        <h2>Vectorizer</h2>
         <p>Convierte imágenes a SVG escalable. Control fino de color, suavizado y ruido.</p>
       </div>
 
-      {!file && (
-        <div
-          className={`upload-area${isDragOver ? ' drag-over' : ''}`}
-          onClick={() => fileInputRef.current?.click()}
-          onDragOver={(e) => { e.preventDefault(); setIsDragOver(true); }}
-          onDragLeave={() => setIsDragOver(false)}
-          onDrop={(e) => { e.preventDefault(); setIsDragOver(false); handleFile(e.dataTransfer.files[0]); }}
-        >
-          <input type="file" ref={fileInputRef} className="hidden-input" accept="image/*"
-            onChange={(e) => handleFile(e.target.files[0])} />
-          <div className="upload-content">
-            <div className="upload-icon-wrapper"><Upload size={38} /></div>
-            <p>SUBE TU IMAGEN AQUÍ</p>
-            <p className="upload-hint">JPG, PNG, WEBP — arrastra o haz clic</p>
-          </div>
-        </div>
-      )}
+      {!file && <UploadArea onFile={handleFile} />}
 
       {error && (
         <div className="error-banner"><AlertTriangle size={18} />{error}</div>
@@ -179,15 +197,26 @@ export default function Vectorizer() {
         <div className="vectorizer-layout">
           {/* Controls sidebar */}
           <div className="controls-sidebar brutalist-card">
-            <h3><Settings2 size={16} /> CONTROLES</h3>
+            
+            {/* Auto-detección */}
+            {detected && (
+              <div className="auto-detect-hint" title="Preset aplicado automáticamente">
+                <Sparkles size={13} />
+                <span>Detectado: <strong>{typeLabel(detected.type)}</strong> — preset aplicado</span>
+              </div>
+            )}
 
             {/* Presets */}
             <div className="control-group">
-              <label>PRESETS</label>
+              <label>Preset</label>
               <div className="preset-buttons">
                 {Object.entries(PRESETS).map(([key, p]) => (
-                  <button key={key} className="preset-btn" onClick={() => applyPreset(key)}>
-                    {p.icon} {p.label}
+                  <button
+                    key={key}
+                    className={`preset-btn${detected?.type === key ? ' active' : ''}`}
+                    onClick={() => { applyPreset(key); setDetected({ type: key }); }}
+                  >
+                    <p.Icon size={15} /> {p.label}
                   </button>
                 ))}
               </div>
@@ -195,16 +224,16 @@ export default function Vectorizer() {
 
             {/* Mode */}
             <div className="control-group">
-              <label>MODO DE COLOR</label>
+              <label>Modo de color</label>
               <select value={colorMode} onChange={(e) => setColorMode(e.target.value)} className="brutalist-input">
-                <option value="color">Multicolor (Automático)</option>
-                <option value="monochrome">A Una Tinta (Logos)</option>
+                <option value="color">Multicolor (automático)</option>
+                <option value="monochrome">A una tinta (logos)</option>
               </select>
             </div>
 
             {colorMode === 'monochrome' && (
               <div className="control-group">
-                <label>COLOR DE TINTA</label>
+                <label>Color de tinta</label>
                 <input type="color" value={monoColor}
                   onChange={(e) => setMonoColor(e.target.value)}
                   className="color-picker" />
@@ -213,7 +242,7 @@ export default function Vectorizer() {
 
             {colorMode === 'color' && (
               <div className="control-group">
-                <label>CANTIDAD DE COLORES <span>{colors}</span></label>
+                <label>Cantidad de colores <span>{colors}</span></label>
                 <input type="range" min="2" max="64" value={colors}
                   onChange={(e) => setColors(Number(e.target.value))}
                   className="brutalist-slider" />
@@ -221,40 +250,32 @@ export default function Vectorizer() {
             )}
 
             <div className="control-group">
-              <label>SUAVIZADO (BLUR) <span>{blurRadius}</span></label>
+              <label>Suavizado <span>{blurRadius}</span></label>
               <input type="range" min="0" max="5" step="1" value={blurRadius}
                 onChange={(e) => setBlurRadius(Number(e.target.value))}
                 className="brutalist-slider" />
             </div>
 
             <div className="control-group">
-              <label>TOLERANCIA LÍNEAS RECTAS <span>{ltres}</span></label>
+              <label>Tolerancia · rectas <span>{ltres}</span></label>
               <input type="range" min="0.1" max="5" step="0.1" value={ltres}
                 onChange={(e) => setLtres(Number(e.target.value))}
                 className="brutalist-slider" />
             </div>
 
             <div className="control-group">
-              <label>TOLERANCIA CURVAS <span>{qtres}</span></label>
+              <label>Tolerancia · curvas <span>{qtres}</span></label>
               <input type="range" min="0.1" max="5" step="0.1" value={qtres}
                 onChange={(e) => setQtres(Number(e.target.value))}
                 className="brutalist-slider" />
             </div>
 
             <div className="control-group">
-              <label>ELIMINAR RUIDO (PX) <span>{pathomit}</span></label>
+              <label>Eliminar ruido <span>{pathomit}</span></label>
               <input type="range" min="0" max="64" step="1" value={pathomit}
                 onChange={(e) => setPathomit(Number(e.target.value))}
                 className="brutalist-slider" />
             </div>
-
-            <button className="btn-primary" onClick={handleVectorize}
-              disabled={isProcessing} style={{ marginTop: '0.25rem' }}>
-              {isProcessing
-                ? <><Loader2 className="spinner" size={16} /> Vectorizando...</>
-                : <><Layers size={16} /> TRAZAR A SVG</>}
-            </button>
-            <button className="btn-secondary" onClick={resetState}>CANCELAR</button>
           </div>
 
           {/* Preview area */}
@@ -265,7 +286,7 @@ export default function Vectorizer() {
                 {isProcessing && (
                   <div className="loading-overlay">
                     <Loader2 className="spinner" size={44} />
-                    <p>CALCULANDO VECTORES...</p>
+                    <p>{progressText || 'Calculando vectores…'}</p>
                   </div>
                 )}
               </div>
@@ -303,14 +324,29 @@ export default function Vectorizer() {
                     </div>
                   </div>
                 )}
-
-                <button className="btn-primary" onClick={handleDownload}
-                  style={{ marginTop: '0.875rem', width: '100%' }}>
-                  <Download size={17} /> DESCARGAR SVG
-                </button>
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Acción principal en la zona del pulgar, no al final del scroll */}
+      {file && (
+        <div className="action-dock">
+          {svgContent && !isProcessing ? (
+            <button className="btn-primary" onClick={handleDownload}>
+              <Download size={17} /> Descargar SVG
+            </button>
+          ) : (
+            <button className="btn-primary" onClick={handleVectorize} disabled={isProcessing}>
+              {isProcessing
+                ? <><Loader2 className="spinner" size={17} /> Vectorizando…</>
+                : <><Layers size={17} /> Trazar a SVG</>}
+            </button>
+          )}
+          <button className="btn-secondary" onClick={isProcessing ? cancelProcessing : resetState}>
+            Cancelar
+          </button>
         </div>
       )}
     </div>

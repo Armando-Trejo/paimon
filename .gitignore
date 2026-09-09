@@ -12,6 +12,15 @@ dist
 dist-ssr
 *.local
 
+# Artefactos de build — se publican en Releases, no en el repo
+*.apk
+*.aab
+release/
+
+# Basura de montajes FUSE
+.fuse_hidden*
+inst_user_settings.tmp
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
@@ -22,3 +31,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Skills de agente instaladas con `npx skills add` — 14 MB de copias de
+# repos ajenos, duplicadas en .claude/skills y .agents/skills. Se restauran
+# desde skills-lock.json, que si se versiona.
+.claude/skills/
+.agents/

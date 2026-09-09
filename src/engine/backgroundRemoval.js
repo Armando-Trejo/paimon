@@ -1,0 +1,236 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// src/engine/backgroundRemoval.js
+// Servicio de eliminación de fondos vía @huggingface/transformers.
+//
+// Todos los modelos son de licencia permisiva (MIT / Apache-2.0) → uso comercial
+// permitido. Reemplazan a RMBG-1.4 / RMBG-2.0 (CC BY-NC, no comercial).
+// - Elige WebGPU con fallback automático a WASM.
+// - Cachea los pipelines ya cargados en memoria (cambiar de modelo es instantáneo).
+// - Post-proceso opcional de bordes (feathering) para recortes de calidad pro.
+//
+// Se usa el pipeline `background-removal` de Transformers.js v4 en lugar de
+// AutoModel + AutoProcessor a mano. Antes había que declarar por modelo el
+// nombre del tensor de entrada, el de salida y si hacía falta sigmoid, porque
+// BiRefNet y MODNet no coinciden; el pipeline resuelve eso por arquitectura.
+// Menos código, y añadir un modelo nuevo es una línea de catálogo.
+//
+// IMPORTANTE — `sizeMB` y `dtypes` están verificados contra la API de Hugging
+// Face (`/api/models/<repo>/tree/main`). Se muestran al usuario ANTES de
+// descargar: nunca inventarlos ni estimarlos.
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { detectBackend, pickDtype } from './device';
+import { getTransformers, downloadProgress } from './transformers';
+import { throwIfAborted } from './abort';
+
+// Catálogo de modelos de recorte.
+//
+// `dtypes` lista SOLO las variantes que existen en el repo. `sizeMB` da el peso
+// real de cada una, para poder avisar antes de descargar.
+export const BG_MODELS = {
+  fast: {
+    id: 'fast',
+    label: 'Rápido',
+    desc: 'BiRefNet Lite — equilibrio ideal para móvil',
+    badgeCls: 'badge-fast',
+    hfModel: 'onnx-community/BiRefNet_lite-ONNX',
+    license: 'MIT',
+    dtypes: ['fp16', 'fp32'],
+    sizeMB: { fp16: 109, fp32: 214 },
+  },
+  portrait: {
+    id: 'portrait',
+    label: 'Retrato',
+    desc: 'MODNet — personas y retratos, ultraligero',
+    badgeCls: 'badge-wasm',
+    hfModel: 'Xenova/modnet',
+    license: 'Apache-2.0',
+    // El único repo del catálogo con variantes cuantizadas: en gama baja
+    // descarga 6,3 MB en lugar de 12,4.
+    dtypes: ['quantized', 'uint8', 'q4f16', 'q4', 'bnb4', 'fp16', 'fp32'],
+    sizeMB: { quantized: 6.3, uint8: 6.3, q4f16: 11.3, q4: 22.1, bnb4: 22, fp16: 12.4, fp32: 24.7 },
+  },
+  quality: {
+    id: 'quality',
+    label: 'Alta Calidad',
+    desc: 'BEN2 — máximo detalle en pelo y bordes finos',
+    badgeCls: 'badge-ai',
+    hfModel: 'onnx-community/BEN2-ONNX',
+    license: 'MIT',
+    // BEN2 sustituye a BiRefNet completo: misma licencia MIT, mejor recorte y
+    // 209 MB en lugar de 467 MB. El repo publica solo fp16.
+    dtypes: ['fp16'],
+    sizeMB: { fp16: 209 },
+    heavy: true,
+  },
+};
+
+/** Peso de descarga REAL (MB) del modelo con el backend de este dispositivo. */
+export async function getModelSizeMB(modelId) {
+  const cfg = BG_MODELS[modelId] || BG_MODELS.fast;
+  const backend = await detectBackend();
+  const dtype = pickDtype(backend, cfg);
+  return cfg.sizeMB[dtype] ?? cfg.sizeMB[cfg.dtypes[0]];
+}
+
+/**
+ * Etiquetas de badge para el selector: peso real en este dispositivo +
+ * licencia. { fast: '109 MB · MIT', ... }
+ */
+export async function getModelBadgeLabels() {
+  const entries = await Promise.all(
+    Object.values(BG_MODELS).map(async (m) => [
+      m.id,
+      `${await getModelSizeMB(m.id)} MB · ${m.license}`,
+    ])
+  );
+  return Object.fromEntries(entries);
+}
+
+// Caché en memoria de pipelines ya cargados: { cacheKey: pipeline }
+const _loaded = new Map();
+
+/** Carga (o reutiliza) el pipeline de recorte con el backend/dtype óptimo. */
+async function loadPipeline(modelCfg, onProgress) {
+  const backend = await detectBackend();
+  const dtype = pickDtype(backend, modelCfg);
+  const cacheKey = `${modelCfg.hfModel}::${backend.device}::${dtype}`;
+
+  if (_loaded.has(cacheKey)) return _loaded.get(cacheKey);
+
+  const { pipeline } = await getTransformers();
+  const opts = {
+    device: backend.device, // 'webgpu' | 'wasm'
+    dtype,
+    progress_callback: downloadProgress(onProgress),
+  };
+
+  let pipe;
+  try {
+    pipe = await pipeline('background-removal', modelCfg.hfModel, opts);
+  } catch (err) {
+    // Un dtype declarado puede fallar de todas formas por una op no soportada
+    // en este backend (típico en WebGPU). Se reintenta en WASM antes de rendirse.
+    console.warn(`[bg] ${backend.device}/${dtype} falló, reintentando en wasm:`, err?.message);
+    pipe = await pipeline('background-removal', modelCfg.hfModel, { ...opts, device: 'wasm' });
+  }
+
+  _loaded.set(cacheKey, pipe);
+  return pipe;
+}
+
+/**
+ * Convierte el RGBA del pipeline en un canvas, opcionalmente suavizando el
+ * borde del alfa (transición pro en lugar de recorte con tijera).
+ *
+ * El pipeline ya entrega la imagen compuesta con alfa, así que aquí solo se
+ * reemplaza ese alfa por una versión difuminada; el color no se toca.
+ */
+function toCanvas(rgba, width, height, feather) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+  const data = rgba instanceof Uint8ClampedArray ? rgba : new Uint8ClampedArray(rgba);
+  const imgData = new ImageData(data, width, height);
+
+  if (!feather) {
+    ctx.putImageData(imgData, 0, 0);
+    return canvas;
+  }
+
+  // Alfa → escala de grises en un canvas aparte, blur, y de vuelta al alfa.
+  const mCanvas = document.createElement('canvas');
+  mCanvas.width = width;
+  mCanvas.height = height;
+  const mCtx = mCanvas.getContext('2d', { willReadFrequently: true });
+  const mData = mCtx.createImageData(width, height);
+  for (let p = 0; p < width * height; p++) {
+    const v = data[p * 4 + 3];
+    mData.data[p * 4] = v;
+    mData.data[p * 4 + 1] = v;
+    mData.data[p * 4 + 2] = v;
+    mData.data[p * 4 + 3] = 255;
+  }
+  mCtx.putImageData(mData, 0, 0);
+
+  const bCanvas = document.createElement('canvas');
+  bCanvas.width = width;
+  bCanvas.height = height;
+  const bCtx = bCanvas.getContext('2d', { willReadFrequently: true });
+  // Radio proporcional al tamaño: el feather se percibe igual en cualquier
+  // resolución, en lugar de desaparecer en imágenes grandes.
+  const radius = Math.max(0.6, Math.min(2, Math.round(Math.max(width, height) / 900)));
+  bCtx.filter = `blur(${radius}px)`;
+  bCtx.drawImage(mCanvas, 0, 0);
+  const blurred = bCtx.getImageData(0, 0, width, height).data;
+
+  for (let p = 0; p < width * height; p++) {
+    imgData.data[p * 4 + 3] = blurred[p * 4];
+  }
+  ctx.putImageData(imgData, 0, 0);
+  return canvas;
+}
+
+/**
+ * Elimina el fondo de una imagen.
+ * @param {string} sourceUrl  URL (blob/data) de la imagen ya cargada/comprimida.
+ * @param {object} opts
+ * @param {'fast'|'quality'|'portrait'} opts.modelId
+ * @param {boolean} [opts.feather=true]  Suavizar bordes.
+ * @param {(pct:number, phase:string)=>void} [opts.onProgress]
+ * @param {AbortSignal} [opts.signal]  Cancela entre fases.
+ * @returns {Promise<Blob>} PNG con transparencia.
+ */
+export async function removeBackground(sourceUrl, { modelId = 'fast', feather = true, onProgress, signal } = {}) {
+  const modelCfg = BG_MODELS[modelId] || BG_MODELS.fast;
+  const report = (pct, phase) => onProgress?.(pct, phase);
+
+  report(5, 'Preparando modelo…');
+  throwIfAborted(signal);
+
+  const pipe = await loadPipeline(modelCfg, (dl) => {
+    // Descarga del modelo mapeada a 5→60%.
+    report(5 + Math.round(dl * 0.55), 'Descargando modelo (solo la primera vez)…');
+  });
+
+  report(70, 'Detectando sujeto…');
+  throwIfAborted(signal);
+
+  // El pipeline devuelve un RawImage RGBA del tamaño del original, con el
+  // fondo ya a alfa 0.
+  const out = await pipe(sourceUrl);
+  const result = Array.isArray(out) ? out[0] : out;
+  throwIfAborted(signal);
+
+  report(90, feather ? 'Refinando bordes…' : 'Componiendo resultado…');
+  const canvas = toCanvas(result.data, result.width, result.height, feather);
+
+  const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+  report(100, 'Listo');
+  return blob;
+}
+
+/**
+ * Precarga (warm-up) un modelo para dejarlo descargado y listo offline,
+ * sin procesar ninguna imagen.
+ * @param {'fast'|'quality'|'portrait'} modelId
+ * @param {(pct:number)=>void} [onProgress]  progreso de descarga 0..100
+ */
+export async function warmupModel(modelId = 'fast', onProgress) {
+  const modelCfg = BG_MODELS[modelId] || BG_MODELS.fast;
+  await loadPipeline(modelCfg, (dl) => onProgress?.(dl));
+  return true;
+}
+
+/**
+ * Libera los pipelines cargados. Transformers.js exige `dispose()` para soltar
+ * la sesión ONNX; sin esto, alternar entre los tres modelos deja tres grafos
+ * vivos y en móvil eso acaba en OOM.
+ */
+export async function disposeModels() {
+  const pipes = [..._loaded.values()];
+  _loaded.clear();
+  await Promise.all(pipes.map((p) => p.dispose?.().catch?.(() => {})));
+}

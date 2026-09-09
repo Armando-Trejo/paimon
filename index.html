@@ -9,11 +9,13 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/favicon.png" />
     <link rel="shortcut icon" href="/favicon.png" />
 
-    <!-- Viewport — Mobile First, lock zoom to prevent UI breaking on mobile -->
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <!-- Viewport — Mobile First.
+         El zoom NO se bloquea: `user-scalable=no` incumple WCAG 1.4.4 y en una
+         app de edición de imágenes el usuario necesita acercarse al detalle. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 
     <!-- PWA-style meta -->
-    <meta name="theme-color" content="#06060a" />
+    <meta name="theme-color" content="#08080c" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />

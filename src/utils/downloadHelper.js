@@ -41,8 +41,39 @@ async function blobUrlToBase64(blobUrl) {
 
 // ─── Compress large images before heavy AI processing ────────────────────────
 /**
+ * ¿La imagen tiene píxeles no opacos?
+ * Se muestrea a 64 px de lado: basta para detectar transparencia y evita leer
+ * los píxeles de una imagen de 12 MP solo para responder sí/no.
+ */
+function hasAlpha(img) {
+  const w = Math.max(1, Math.min(64, img.naturalWidth  || img.width));
+  const h = Math.max(1, Math.min(64, img.naturalHeight || img.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0, w, h);
+  try {
+    const { data } = ctx.getImageData(0, 0, w, h);
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] < 255) return true;
+    }
+  } catch {
+    // Canvas contaminado (imagen de otro origen) → asumimos que sí, para no
+    // destruir un canal alfa que no podemos comprobar.
+    return true;
+  }
+  return false;
+}
+
+/**
  * Resize dataUrl/blobUrl to maxSide px (longest side) while keeping aspect ratio.
  * Returns a new dataUrl. Falls through unchanged if already small enough.
+ *
+ * El formato de salida depende del contenido: JPEG comprime mucho mejor, pero
+ * no tiene canal alfa. Antes se usaba JPEG siempre, así que un PNG con
+ * transparencia de más de 2,5 MB perdía el alfa ANTES de llegar al recorte y
+ * aparecía con fondo negro.
  */
 export async function compressImageIfNeeded(sourceUrl, maxSide = 1200, quality = 0.88) {
   return new Promise((resolve) => {
@@ -60,7 +91,9 @@ export async function compressImageIfNeeded(sourceUrl, maxSide = 1200, quality =
       canvas.height = Math.round(h * scale);
       const ctx = canvas.getContext('2d');
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      resolve(canvas.toDataURL('image/jpeg', quality));
+      resolve(hasAlpha(img)
+        ? canvas.toDataURL('image/png')
+        : canvas.toDataURL('image/jpeg', quality));
     };
     img.onerror = () => resolve(sourceUrl);
     img.src = sourceUrl;
@@ -111,7 +144,7 @@ async function scheduleFileNotification(filename) {
  * @param {string} mimeType
  */
 export const downloadAndSaveFile = async (dataUrl, filename, mimeType = 'image/png') => {
-  // Track in recent files regardless of platform
+  // Se registra en «recientes» sin bloquear la descarga (IndexedDB es async).
   addRecentFile({ name: filename, dataUrl, type: mimeType });
 
   if (Capacitor.isNativePlatform()) {
@@ -187,8 +220,14 @@ export const downloadAndSaveFile = async (dataUrl, filename, mimeType = 'image/p
 export const shareFile = async (dataUrl, filename) => {
   if (Capacitor.isNativePlatform()) {
     try {
+      // Los recientes vienen de IndexedDB como blob: URL, no como data: URL.
+      // Sin esta rama se escribía la propia URL como si fuera base64.
       let base64Data = dataUrl;
-      if (dataUrl.startsWith('data:')) base64Data = dataUrl.split(',')[1];
+      if (dataUrl.startsWith('blob:')) {
+        base64Data = await blobUrlToBase64(dataUrl);
+      } else if (dataUrl.startsWith('data:')) {
+        base64Data = dataUrl.split(',')[1];
+      }
 
       const result = await Filesystem.writeFile({
         path: filename,
