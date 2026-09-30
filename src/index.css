@@ -235,20 +235,54 @@ body::after {
 /* ═══════════════════════════════════════════════════════
    SPLASH — 1,2 s (antes 3,4 s sobre otros 2 s del splash nativo)
 ══════════════════════════════════════════════════════════ */
+/* El splash aparecia y desaparecia con un fundido, sin decir nada. Ahora el
+   logo SE DIBUJA: es una app de diseno, y ver el trazo trazarse cuenta de que
+   va el producto en el tiempo que de todas formas se pasa esperando.
+
+   El fundido de salida es ademas la ultima cosa que se ve antes de la app, asi
+   que se resuelve como un material que se va —desenfoque y escala a la vez—
+   en lugar de una opacidad que baja. */
 .splash-screen {
   position: fixed; inset: 0; z-index: 999;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1.2rem;
   background: var(--c-bg);
 }
-.splash-exit { animation: fade-in 0.2s both, fade-in 0.3s 0.9s reverse forwards; }
-.splash-logo-container { width: 96px; height: 96px; }
+.splash-exit { animation: splash-out 0.3s var(--ease-smooth) 0.86s both; }
+@keyframes splash-out {
+  from { opacity: 1; transform: scale(1);     filter: blur(0); }
+  to   { opacity: 0; transform: scale(1.06);  filter: blur(8px); }
+}
+
+.splash-logo-container { width: 96px; height: 96px; color: var(--c-accent); }
+.animated-logo { width: 100%; height: 100%; overflow: visible; }
+
+/* Trazado: `pathLength="1"` en el SVG deja la longitud normalizada, asi que
+   dasharray/offset van en 0..1. El marco exterior entra primero y la figura
+   despues: se lee como que algo se construye, no como dos lineas a la vez. */
+.animated-logo .logo-paths path {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: draw 0.68s var(--ease-smooth) forwards;
+}
+.animated-logo .logo-paths path:nth-child(2) { animation-delay: 0.1s; }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+
+/* El nombre llega cuando el trazo ya se entiende, no a la vez. */
 .splash-name {
   font-family: 'Space Grotesk', sans-serif;
   font-size: 0.72rem; font-weight: 600;
   letter-spacing: 0.35em; text-transform: uppercase;
   color: var(--c-text-2);
+  animation: rise 0.42s var(--ease-smooth) 0.4s both;
 }
-.animated-logo { width: 100%; height: 100%; }
+
+/* Movimiento reducido: sin trazado ni desenfoque, solo un fundido corto. El
+   splash sigue estando —quitarlo dejaria un salto a negro— pero no se mueve. */
+@media (prefers-reduced-motion: reduce) {
+  .animated-logo .logo-paths path { animation: none; stroke-dashoffset: 0; }
+  .splash-name { animation: none; }
+  .splash-exit { animation: fade-in 0.25s 0.86s reverse forwards; }
+}
 
 /* ═══════════════════════════════════════════════════════
    SHELL: HEADER + MAIN + NAV
@@ -900,6 +934,10 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--c-accent
 .editor-container { display: flex; flex-direction: column; gap: 0.75rem; }
 .canvas-wrapper {
   display: grid; place-items: center;
+  /* El lienzo se amplia con transform y se sale del contenedor: sin recorte,
+     la imagen ampliada tapaba la barra de herramientas. */
+  position: relative;
+  overflow: hidden;
   min-height: 240px;
   padding: 0.5rem;
   border: 1px solid var(--c-border);
@@ -912,7 +950,36 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--c-accent
   background-size: 18px 18px;
   background-position: 0 0, 9px 9px;
 }
-.editing-canvas { max-width: 100%; max-height: 55vh; object-fit: contain; touch-action: none; }
+.editing-canvas {
+  max-width: 100%; max-height: 55vh; object-fit: contain;
+  /* `touch-action: none` es obligatorio: sin el, el WebView se queda el
+     pellizco para hacer zoom de pagina y el lienzo nunca ve el gesto. */
+  touch-action: none;
+  transform-origin: center center;
+  /* Solo transform: la animacion vive en el compositor y no repinta el
+     lienzo, que es lo caro aqui. */
+  will-change: transform;
+}
+/* Indicador de zoom: aparece solo cuando hay zoom, y no intercepta toques. */
+.zoom-badge {
+  position: absolute; top: 0.5rem; right: 0.5rem;
+  z-index: 2;
+  padding: 0.2rem 0.5rem;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--c-bg) 78%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--c-text-2);
+  font-size: 0.66rem; font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.canvas-hint {
+  margin-top: 0.35rem;
+  font-size: 0.68rem; color: var(--c-text-3); text-align: center;
+}
+/* Con raton no hay pellizco ni doble toque: la pista seria instrucciones para
+   un gesto que ese dispositivo no tiene. */
+@media (pointer: fine) { .canvas-hint { display: none; } }
 .cursor-erase, .cursor-restore { cursor: crosshair; }
 /* El modo selección no pinta: el cursor promete un clic, no un trazo. */
 .cursor-select { cursor: pointer; }

@@ -1,9 +1,11 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { Download, Eraser, Brush, Undo2, Redo2, Loader2, AlertTriangle, Zap, Columns2, HardDriveDownload, SlidersHorizontal, Crosshair } from 'lucide-react';
+import { Download, Eraser, Brush, Undo2, Redo2, Loader2, AlertTriangle, Zap, Columns2, HardDriveDownload, SlidersHorizontal, Crosshair, Maximize2 } from 'lucide-react';
 import { downloadAndSaveFile, compressImageIfNeeded } from '../utils/downloadHelper';
 import { removeBackground, BG_MODELS, getModelBadgeLabels } from '../engine/backgroundRemoval';
 import { isAbortError } from '../engine/abort';
 import { createClickSegmenter } from '../engine/clickSegment';
+import { useCanvasGestures } from '../utils/useCanvasGestures';
+import { tapLight, tapMedium, notifySuccess, notifyError } from '../utils/haptics';
 import OfflineModels from './OfflineModels';
 import UploadArea from './UploadArea';
 import ChipGroup from './ChipGroup';
@@ -176,6 +178,9 @@ export default function MagicEraser() {
       setIsProcessing(false);
       setIsEditing(true);
       setProgressPercent(100);
+      // El recorte tarda y la gente deja de mirar la pantalla: avisar sin
+      // pantalla es justo para lo que sirve un háptico.
+      notifySuccess();
 
       const prev = parseInt(localStorage.getItem(STATS_KEY) || '0', 10);
       localStorage.setItem(STATS_KEY, String(prev + 1));
@@ -187,6 +192,7 @@ export default function MagicEraser() {
         return;
       }
       console.error('BG removal error:', err);
+      notifyError();
       setError(`Error: ${err.message || 'Verifica tu conexión e intenta de nuevo.'}`);
       setIsProcessing(false);
       setProgressPercent(0);
@@ -355,6 +361,7 @@ export default function MagicEraser() {
       const alpha = await seg.segment(samPoints.current);
       applyAlphaMask(alpha);
       pushHistory();
+      tapLight();
     } catch (err) {
       console.error('[eraser] fallo al segmentar:', err);
       setSamState('error');
@@ -368,6 +375,7 @@ export default function MagicEraser() {
     samPoints.current = [];
     setSamPointCount(0);
     setBrushMode(mode);
+    tapLight();
   }, []);
 
   /* El segmentador retiene los embeddings de la imagen (varios MB), así que se
@@ -431,6 +439,9 @@ export default function MagicEraser() {
 
   const startDrawing = (e) => {
     e.preventDefault();
+    // Dos dedos son un gesto de encuadre, no un trazo: si no se corta aquí,
+    // pellizcar deja un borrón pintado por el camino.
+    if (isGesturing()) { isDrawing.current = false; return; }
     // En modo selección el lienzo no se pinta: el toque es una orden para el
     // modelo, no un trazo.
     if (brushMode === 'select') { handleSelectTap(e); return; }
@@ -450,6 +461,7 @@ export default function MagicEraser() {
     setBrushPos({ x: cx, y: cy, visible: true });
 
     if (brushMode === 'select') return;
+    if (isGesturing()) { isDrawing.current = false; return; }
     if (!isDrawing.current || !maskRef.current) return;
     const curPos = getCanvasPos(e);
     const ctx = maskRef.current.getContext('2d', { willReadFrequently: true });
@@ -573,6 +585,20 @@ export default function MagicEraser() {
     const name = bgFill === 'transparent' ? 'paimon-cutout.png' : 'paimon-fondo.png';
     downloadAndSaveFile(dataUrl, name, 'image/png');
   };
+
+  /* Pellizco y desplazamiento sobre el lienzo. El transform va al propio
+     <canvas>, así que `getCanvasPos` sigue devolviendo coordenadas correctas
+     con cualquier zoom sin cambiar nada del pincel. */
+  const { elRef: canvasGestureRef, scale: canvasScale, reset: resetZoom, isGesturing } =
+    useCanvasGestures({ enabled: isEditing && !showComparison });
+
+  /* El lienzo lo necesitan dos sitios: el componente (para pintar) y el hook
+     de gestos (para el transform). Un callback inline se recrearia en cada
+     render y React lo invocaria con null y luego con el nodo cada vez. */
+  const attachCanvas = useCallback((node) => {
+    canvasRef.current = node;
+    canvasGestureRef.current = node;
+  }, [canvasGestureRef]);
 
   /* Si otra herramienta mandó aquí su resultado, se carga solo. */
   useHandoff(handleFile);
@@ -708,6 +734,16 @@ export default function MagicEraser() {
                 disabled={historyStep >= history.length - 1} title="Rehacer (Ctrl+Y)" aria-label="Rehacer">
                 <Redo2 size={18} />
               </button>
+              {canvasScale > 1.05 && (
+                <button
+                  className="btn-tool"
+                  onClick={() => { resetZoom(); tapMedium(); }}
+                  title="Volver a encajar"
+                  aria-label="Volver a encajar la imagen"
+                >
+                  <Maximize2 size={18} />
+                </button>
+              )}
               <button
                 className={`btn-tool${showComparison ? ' active' : ''}`}
                 onClick={() => setShowComparison(v => !v)}
@@ -749,13 +785,14 @@ export default function MagicEraser() {
               <span className="comparison-label comparison-label-after">Sin fondo</span>
             </div>
           ) : (
+            <>
             <div
               className="canvas-wrapper"
               onMouseLeave={() => setBrushPos(p => ({ ...p, visible: false }))}
               style={bgFill !== 'transparent' ? { background: bgFill } : undefined}
             >
               <canvas
-                ref={canvasRef}
+                ref={attachCanvas}
                 onMouseDown={startDrawing}
                 onMouseMove={draw}
                 onMouseUp={stopDrawing}
@@ -765,7 +802,16 @@ export default function MagicEraser() {
                 onTouchEnd={stopDrawing}
                 className={`editing-canvas cursor-${brushMode}`}
               />
+              {canvasScale > 1.05 && (
+                <span className="zoom-badge" aria-hidden="true">
+                  {Math.round(canvasScale * 100)}%
+                </span>
+              )}
             </div>
+            <p className="canvas-hint">
+              Pellizca para acercar · doble toque para encajar
+            </p>
+            </>
           )}
 
           {/* Estado del modo selección. Descargar SlimSAM la primera vez son

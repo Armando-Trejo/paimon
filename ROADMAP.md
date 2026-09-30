@@ -399,6 +399,61 @@ Decisiones de fondo:
   `Suspense`: el observador no encontraba el titular en el primer frame y el
   nombre de la pantalla anterior se quedaba en la barra. Ahora reintenta.
 
+### Fase 3 — Gestos, háptics y splash (hecho)
+
+Trabajo guiado por la skill `apple-design` (*Designing Fluid Interfaces*, WWDC
+2018) y `capacitor-splash-screen`, localizada con la skill `find-skills`.
+
+**Gestos en el editor** (`useCanvasGestures.js` + `spring.js`)
+
+- Pellizco para acercar (1×–8×), dos dedos para desplazar, doble toque para
+  encajar. Reparto estándar de apps de dibujo: **un dedo pinta, dos encuadran**.
+  Antes, afinar una máscara en un móvil era pintar a ciegas — la imagen entraba
+  entera en 55vh y el pelo de un retrato medía dos píxeles.
+- El transform se aplica **al propio `<canvas>`**, no a un envoltorio:
+  `getBoundingClientRect()` ya devuelve el rectángulo transformado, así que la
+  conversión de coordenadas del pincel sigue siendo correcta con cualquier zoom
+  sin tocar una línea de su código.
+- **Muelle propio en 90 líneas** en vez de Motion/Framer Motion (~40 KB): la app
+  promete funcionar sin conexión y aquí solo hay que interpolar tres números.
+  Parámetros al estilo de Apple (`response` + `damping`), no masa/rigidez.
+- Seguimiento 1:1 con los dedos en pantalla; al soltar, la **velocidad del gesto
+  se entrega al muelle**, así que no hay costura entre arrastrar y asentarse.
+  Punto de reposo **proyectado** con la fórmula de decaimiento exponencial de
+  iOS, no con la de libro de física.
+- **Resistencia progresiva** fuera de los topes en lugar de parar en seco.
+- Todo **interrumpible**: volver a pellizcar durante el asentamiento lo redirige
+  desde el valor en pantalla, sin saltos.
+- Respeta `prefers-reduced-motion`: sin muelle, colocación directa.
+
+**Háptics** (`haptics.js`, `@capacitor/haptics`)
+
+Cuatro funciones con nombre de momento, no una `vibrate(ms)` genérica que
+invite a salpicar vibraciones. Se usan solo donde hay significado: al terminar
+el recorte (la gente deja de mirar la pantalla), al aplicar una selección por
+toque, al cambiar de herramienta y al fallar. Respaldo a la Vibration API en
+web.
+
+**Splash**
+
+El logo **se dibuja** en lugar de aparecer: los dos paths llevan
+`pathLength="1"`, lo que normaliza la longitud del trazo y permite animar
+`stroke-dashoffset` en unidades 0..1 sin medirlos con JS. El marco entra
+primero y la figura después. La salida es un material que se va —desenfoque y
+escala a la vez— no una opacidad que baja. El logo pasa a `currentColor`: antes
+era un violeta fijo que en tema claro perdía contraste.
+
+### Verificado
+
+Pellizco 1×→4×, desplazamiento, rubber-band (990% durante el gesto → 800% al
+soltar) y muelle (converge en 39 frames, sin rebote con damping 1) comprobados
+en el navegador con eventos de puntero sintéticos.
+
+**No se pudo comprobar el doble toque ni el asentamiento visual**: el panel del
+navegador estaba oculto y ahí `requestAnimationFrame` no dispara ni un frame,
+así que ninguna animación de muelle corre. La matemática del muelle sí se
+verificó aparte, sustituyendo rAF por un reloj de `setTimeout`.
+
 ### Pendiente
 
 - **VTracer WASM** en el Vectorizer (sigue en `imagetracerjs`).
@@ -407,7 +462,6 @@ Decisiones de fondo:
 - **Procesado por lotes**: aplicar la misma operación a varias imágenes.
 - **Swin2SR / Real-ESRGAN**: bloqueados por exports ONNX rotos; reintentar al
   subir Transformers.js y quitar TensorFlow.js entonces.
-- **Gestos en el editor** (pinch-zoom, paneo) y haptics.
 - Probar BEN2 y SlimSAM **en un teléfono real**: verificados por API y build,
   no en dispositivo.
 
