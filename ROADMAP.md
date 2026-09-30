@@ -590,6 +590,49 @@ tu resultado—, entrada desde `scale(0.96)` y no desde 0, y respeto a
 `prefers-reduced-motion`. Las estadísticas del resultado suben de 1,1rem a
 escala de titular, con la primera en el color de la herramienta.
 
+### Motor de vectorización: VTracer (hecho)
+
+Tercer motor, y el que el roadmap pedía desde la Fase 0. Se llegó a él
+probando los seis paquetes que existen, no descartando sobre el papel:
+
+| Paquete | Resultado |
+|---|---|
+| `vtracer-wasm` 0.1.0 | panic «unreachable» con cualquier entrada, incluso config vacía |
+| `@visioncortex/vtracer` | build de Node: carga el .wasm con `fs.readFileSync` |
+| `vectortracer` | carga, pero solo expone el convertidor binario |
+| **`wasm_vtracer`** | **funciona en navegador, API completa de color** |
+
+Requiere `vite-plugin-wasm` (los builds de bundler de wasm-pack usan
+`import * as wasm from './x.wasm'`). El acompañante habitual
+`vite-plugin-top-level-await` **no** se puede usar: depende de rollup y Vite 8
+va sobre rolldown.
+
+**Por qué VTracer y no potrace.** Potrace es un trazador binario: el color lo
+consigue posterizando en N bandas de luminancia y trazando una capa por banda,
+lo que apila formas solapadas para representar un color plano. VTracer agrupa
+colores de verdad y emite una figura por región real. Medido con la misma
+métrica de fidelidad:
+
+| Caso | VTracer | Potrace |
+|---|---|---|
+| Logo | err 1,31 · 6 KB · **16 paths** | err 1,25 · 10 KB · 55 paths |
+| Transparencia | err **0,75** · **2 KB** · **3 paths** | err 3,33 · 10 KB · 68 paths |
+| Foto | err 10,0 · **51 KB** · **101 paths** | err **5,37** · 172 KB · 406 paths |
+
+En logo empatan en fidelidad con 3,4× menos paths. Con transparencia no hay
+comparación —3 paths contra 68— porque potrace trata el alfa como una banda
+más. Solo en foto potrace es más fiel, a cambio de un SVG 3,4× más pesado con
+406 figuras apiladas; vectorizar una foto siempre es estilizarla, y 101
+figuras limpias sirven más que 406 bandas.
+
+En la app, sobre el mismo logo: **230 curvas, 16 paths, 6,8 KB** frente a
+184 curvas, 51 paths y 8,6 KB de potrace.
+
+Efectos colaterales: desaparece el concepto de «niveles de posterización» (que
+ya había costado una premisa equivocada) y con él el presupuesto de memoria,
+porque VTracer no traza N capas. Los controles pasan a su vocabulario: riqueza
+de color, agrupar tonos parecidos, esquinas vivas y eliminar motas.
+
 ### Pendiente
 
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y

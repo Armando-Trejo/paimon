@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import wasm from 'vite-plugin-wasm'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { existsSync, readFileSync } from 'node:fs'
@@ -31,7 +32,11 @@ const { version } = JSON.parse(
 export default defineConfig({
   base: './',
   define: { __APP_VERSION__: JSON.stringify(version) },
-  plugins: [react()],
+  // wasm-pack publica sus paquetes con `import * as wasm from './x.wasm'`, que
+  // Vite no resuelve por su cuenta. El acompanante habitual
+  // (vite-plugin-top-level-await) NO se usa: depende de rollup y Vite 8 va
+  // sobre rolldown. Los navegadores objetivo soportan top-level await nativo.
+  plugins: [react(), wasm()],
   resolve: {
     alias: ORT_ROOT ? { 'onnxruntime-web-dist': join(ORT_ROOT, 'dist') } : {},
   },

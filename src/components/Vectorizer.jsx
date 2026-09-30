@@ -20,36 +20,30 @@ const PRESETS = {
   logo: {
     label: 'Logo',
     Icon: Square,
-    // Un logo suele tener pocos colores planos: posterizar poco conserva los
-    // colores de marca y evita inventar tintas intermedias.
     colorMode: 'color',
-    // 24 bandas: con un logo cuesta lo mismo que 4 (9 KB, ~83 ms) y el error
-    // frente al original baja de 19,6 a 1,3.
-    colors: 24,
-    smoothing: 0.6,    // menos redondeo: un logo suele tener esquinas duras
-    detail: 0.2,
-    despeckle: 2,
+    colorDepth: 6,    // bits por canal: suficiente para colores de marca planos
+    grouping: 16,     // agrupa fuerte: un logo son regiones planas, no degradados
+    corners: 60,
+    despeckle: 4,     // se come el ruido de compresion del PNG
   },
   illustration: {
     label: 'Ilustración',
     Icon: Palette,
     colorMode: 'color',
-    colors: 24,
-    smoothing: 0.8,
-    detail: 0.2,
-    despeckle: 2,
+    colorDepth: 7,
+    grouping: 10,
+    corners: 60,
+    despeckle: 3,
   },
   photo: {
     label: 'Fotografía',
     Icon: Camera,
-    // Vectorizar una foto siempre es estilizarla: mas niveles la acercan al
-    // original a costa de peso, y por debajo de ~24 se ve como un cartel.
     colorMode: 'color',
-    // En una foto sí escala el coste con las bandas; del tamaño resultante se
-    // encarga el presupuesto del motor, que reescala la imagen si hace falta.
-    colors: 16,
-    smoothing: 0.8,
-    detail: 0.15,
+    // Vectorizar una foto siempre es estilizarla. Mas profundidad y menos
+    // agrupacion la acercan al original a costa de paths.
+    colorDepth: 8,
+    grouping: 6,
+    corners: 45,
     despeckle: 2,
   },
 };
@@ -67,10 +61,10 @@ export default function Vectorizer() {
   // Controls
   const [colorMode, setColorMode]   = useState('color');
   const [monoColor, setMonoColor]   = useState('#000000');
-  const [colors, setColors]         = useState(16);
-  const [smoothing, setSmoothing]   = useState(1);
-  const [detail, setDetail]         = useState(0.2);
-  const [despeckle, setDespeckle]   = useState(2);
+  const [colorDepth, setColorDepth] = useState(6);
+  const [grouping, setGrouping]     = useState(16);
+  const [corners, setCorners]       = useState(60);
+  const [despeckle, setDespeckle]   = useState(4);
   const [sheetOpen, setSheetOpen]   = useState(false);
   /* Los ajustes han cambiado desde el trazado que se está viendo. */
   const [stale, setStale]           = useState(false);
@@ -87,9 +81,9 @@ export default function Vectorizer() {
   const applyPreset = (key) => {
     const p = PRESETS[key];
     setColorMode(p.colorMode);
-    setColors(p.colors);
-    setSmoothing(p.smoothing);
-    setDetail(p.detail);
+    setColorDepth(p.colorDepth);
+    setGrouping(p.grouping);
+    setCorners(p.corners);
     setDespeckle(p.despeckle);
   };
 
@@ -133,7 +127,6 @@ export default function Vectorizer() {
          los niveles de posterización a los que la imagen usa de verdad, en
          lugar de un número fijo. */
       setColorMode(analysis.suggestedColorMode);
-      setColors(analysis.suggestedColors);
       if (analysis.suggestedColorMode === 'monochrome') setMonoColor(analysis.dominantInk);
       setDetected({
         type: analysis.suggestedPreset,
@@ -166,11 +159,11 @@ export default function Vectorizer() {
     try {
       const { svg } = await vectorizeImage(previewUrl, {
         colorMode,
-        colors,
-        monoColor,
-        smoothing,
-        detail,
+        colorDepth,
+        grouping,
+        corners,
         despeckle,
+        monoColor,
         signal,
         onProgress: (_pct, phase) => { if (!signal.aborted && phase) setProgressText(phase); },
       });
@@ -378,23 +371,24 @@ export default function Vectorizer() {
               onChange={(e) => tweak(setMonoColor)(e.target.value)} className="color-picker" />
           </div>
         ) : (
-          <div className="control-group">
-            <label>Niveles de color <span>{colors}</span></label>
-            <input type="range" min="2" max="64" step="1" value={colors}
-              onChange={(e) => tweak(setColors)(Number(e.target.value))} className="brutalist-slider" />
-          </div>
+          <>
+            <div className="control-group">
+              <label>Riqueza de color <span>{colorDepth}</span></label>
+              <input type="range" min="1" max="8" step="1" value={colorDepth}
+                onChange={(e) => tweak(setColorDepth)(Number(e.target.value))} className="brutalist-slider" />
+            </div>
+            <div className="control-group">
+              <label>Agrupar tonos parecidos <span>{grouping}</span></label>
+              <input type="range" min="0" max="64" step="1" value={grouping}
+                onChange={(e) => tweak(setGrouping)(Number(e.target.value))} className="brutalist-slider" />
+            </div>
+          </>
         )}
 
         <div className="control-group">
-          <label>Redondeo de esquinas <span>{smoothing.toFixed(2)}</span></label>
-          <input type="range" min="0" max="1.334" step="0.02" value={smoothing}
-            onChange={(e) => tweak(setSmoothing)(Number(e.target.value))} className="brutalist-slider" />
-        </div>
-
-        <div className="control-group">
-          <label>Fidelidad al contorno <span>{detail.toFixed(2)}</span></label>
-          <input type="range" min="0.05" max="2" step="0.05" value={detail}
-            onChange={(e) => tweak(setDetail)(Number(e.target.value))} className="brutalist-slider" />
+          <label>Esquinas vivas <span>{corners}°</span></label>
+          <input type="range" min="0" max="180" step="5" value={corners}
+            onChange={(e) => tweak(setCorners)(Number(e.target.value))} className="brutalist-slider" />
         </div>
 
         <div className="control-group">
@@ -402,6 +396,7 @@ export default function Vectorizer() {
           <input type="range" min="0" max="64" step="1" value={despeckle}
             onChange={(e) => tweak(setDespeckle)(Number(e.target.value))} className="brutalist-slider" />
         </div>
+
       </Sheet>
 
       {burst && (
