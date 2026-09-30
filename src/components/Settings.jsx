@@ -74,7 +74,7 @@ export default function Settings({ theme, onToggleTheme }) {
                 Los modelos se descargan una vez y se quedan guardados.
               </span>
             </span>
-            <span className="settings-row-value">{readyCount} / {totalCount}</span>
+            <span className="settings-row-value" data-metric>{readyCount} / {totalCount}</span>
           </div>
 
           <div className="settings-row">
@@ -88,7 +88,7 @@ export default function Settings({ theme, onToggleTheme }) {
                   : 'WebGPU no disponible en este dispositivo; se usa la CPU.'}
               </span>
             </span>
-            <span className="settings-row-value">{backend ? (backend.webgpu ? 'WebGPU' : 'CPU') : '…'}</span>
+            <span className="settings-row-value" data-metric>{backend ? (backend.webgpu ? 'WebGPU' : 'CPU') : '…'}</span>
           </div>
         </div>
       </section>
@@ -107,7 +107,7 @@ export default function Settings({ theme, onToggleTheme }) {
                   : 'Modelos y trabajos recientes guardados en este dispositivo.'}
               </span>
             </span>
-            <span className="settings-row-value">
+            <span className="settings-row-value" data-metric>
               {estimate ? `${estimate.usageMB} MB` : '—'}
             </span>
           </div>

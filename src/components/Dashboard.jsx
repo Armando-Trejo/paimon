@@ -25,21 +25,28 @@ export default function Dashboard({ onSelectTool, onPreloadTool, onViewRecent })
 
   return (
     <div className="dashboard-container">
-      {/* ── Saludo + dato hero + el mensaje que nos diferencia ── */}
+      {/* ── Saludo ──
+          La píldora de «sin conexión» estaba ENCIMA del titular, en posición
+          de antetítulo — el patrón que hace que un titular parezca un pie de
+          foto. Ahora va debajo, como lo que es: un dato sobre el producto, no
+          una introducción al saludo. */}
       <div className="dashboard-greeting fade-in-up">
+        <h2>{greeting}</h2>
+        <p>¿Con qué herramienta empezamos hoy?</p>
         <span className="offline-pill">
           <PlaneTakeoff size={13} /> Funciona sin conexión
         </span>
-        <h2>{greeting}</h2>
-        {processedCount > 0 ? (
-          <div className="dashboard-stats">
-            <strong>{processedCount}</strong>
-            <span>{processedCount === 1 ? 'imagen procesada' : 'imágenes procesadas'}</span>
-          </div>
-        ) : (
-          <p>¿Con qué herramienta empezamos hoy?</p>
-        )}
       </div>
+
+      {/* ── El contador, a escala de dato ──
+          Era una línea de texto de 0,82rem perdida bajo el saludo. Es el único
+          número que la app sabe de ti: se trata como tal. */}
+      {processedCount > 0 && (
+        <div className="stat-hero fade-in-up">
+          <strong>{processedCount}</strong>
+          <span>{processedCount === 1 ? 'imagen procesada' : 'imágenes procesadas'}</span>
+        </div>
+      )}
 
       {/* ── Bento de herramientas ── */}
       <section>

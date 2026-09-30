@@ -401,30 +401,44 @@ body::after {
 ══════════════════════════════════════════════════════════ */
 .dashboard-container { display: flex; flex-direction: column; gap: 1.6rem; }
 
-.dashboard-greeting { display: flex; flex-direction: column; gap: 0.5rem; }
+.dashboard-greeting { display: flex; flex-direction: column; align-items: flex-start; gap: 0.55rem; }
 .dashboard-greeting h2 {
   /* Sentence case y tamaño de display: antes iba a 0,9rem en MAYÚSCULAS con
-     letter-spacing, y leía como una etiqueta en vez de como un saludo. */
-  font-size: clamp(1.7rem, 8vw, 2.4rem);
+     letter-spacing, y leía como una etiqueta en vez de como un saludo.
+     Sube de escala y aprieta el tracking: en un titular grande las letras se
+     leen demasiado separadas si se deja el espaciado del cuerpo. */
+  font-size: clamp(2.1rem, 10vw, 3rem);
   font-weight: 700;
-  letter-spacing: -0.02em;
+  line-height: 1.02;
+  letter-spacing: -0.035em;
 }
 .dashboard-greeting > p { font-size: 0.9rem; color: var(--c-text-2); }
 
-/* Dato hero: el contador pasa de nota al pie a protagonista */
-.dashboard-stats { display: flex; align-items: baseline; gap: 0.5rem; margin-top: 0.3rem; }
-.dashboard-stats strong {
-  font-family: 'Space Grotesk', sans-serif;
-  font-size: clamp(2rem, 11vw, 3rem);
-  font-weight: 700; line-height: 1;
-  letter-spacing: -0.03em;
-  font-variant-numeric: tabular-nums;
+/* Tarjeta de dato: el contador era una línea de 0,82rem bajo el saludo. Es el
+   unico numero que la app sabe de ti, asi que ocupa su propia superficie y el
+   numero se pinta en el acento — el mismo tratamiento que reciben los datos en
+   el resultado de una herramienta. */
+.stat-hero {
+  display: flex; align-items: baseline; gap: 0.6rem;
+  padding: 1rem 1.15rem 1.1rem;
+  border-radius: var(--radius-lg);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
 }
-.dashboard-stats span { font-size: 0.82rem; color: var(--c-text-2); }
+.stat-hero strong {
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: clamp(2.4rem, 14vw, 3.6rem);
+  font-weight: 700; line-height: 0.85;
+  letter-spacing: -0.045em;
+  font-variant-numeric: tabular-nums;
+  color: var(--c-accent-2);
+}
+.stat-hero span { font-size: 0.85rem; font-weight: 600; color: var(--c-text-2); }
 
 /* El mensaje que nos diferencia: único sitio donde aparece el lima */
 .offline-pill {
   align-self: flex-start;
+  margin-top: 0.15rem;
   display: inline-flex; align-items: center; gap: 0.4rem;
   padding: 0.32rem 0.75rem;
   border-radius: var(--radius-pill);
@@ -435,7 +449,9 @@ body::after {
 
 .section-label {
   display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;
-  margin-bottom: 0.7rem;
+  /* Mas aire encima que debajo: una etiqueta pertenece a lo que viene despues,
+     no a lo que la precede. */
+  margin: 0.4rem 0 0.7rem;
   font-size: 0.72rem; font-weight: 700;
   letter-spacing: 0.1em; text-transform: uppercase;
   color: var(--c-text-3);
@@ -632,6 +648,15 @@ button.settings-row:disabled { opacity: 0.55; }
   font-size: 0.8rem; font-weight: 600; color: var(--c-text-2);
   white-space: nowrap;
 }
+/* «0 / 3», «WebGPU», «128 MB» son datos, no etiquetas: se leen antes que el
+   titulo de su fila y por eso van en el acento y a mas cuerpo. Es el mismo
+   tratamiento que reciben las estadisticas de un resultado. */
+.settings-row-value[data-metric] {
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 1.05rem; font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--c-accent-2);
+}
 
 /* ═══════════════════════════════════════════════════════
    FORMULARIO Y CONTROLES
@@ -796,10 +821,14 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--c-accent
 .tool-workspace { display: flex; flex-direction: column; gap: 1rem; flex: 1; }
 .tool-workspace-header { display: flex; flex-direction: column; gap: 0.2rem; }
 .tool-workspace-header h2 {
-  /* Sentence case: "Magic Eraser", no "MAGIC ERASER" */
-  font-size: clamp(1.5rem, 6.5vw, 2rem);
+  /* Sentence case: "Magic Eraser", no "MAGIC ERASER".
+     Misma escala y tracking que el saludo del dashboard: con el patron de
+     titulo grande, este ES el titulo de la pantalla y no puede ir dos pasos
+     por debajo del de inicio. */
+  font-size: clamp(1.9rem, 9vw, 2.6rem);
   font-weight: 700;
-  letter-spacing: -0.02em;
+  line-height: 1.04;
+  letter-spacing: -0.035em;
 }
 .tool-workspace-header p { font-size: 0.85rem; color: var(--c-text-2); }
 

@@ -633,6 +633,30 @@ ya había costado una premisa equivocada) y con él el presupuesto de memoria,
 porque VTracer no traza N capas. Los controles pasan a su vocabulario: riqueza
 de color, agrupar tonos parecidos, esquinas vivas y eliminar motas.
 
+### El idioma visual, extendido al resto de pantallas (hecho)
+
+Lo estrenado en el momento de resultado se aplica donde ya había datos que no
+se estaban tratando como tales:
+
+- **Dashboard**: el contador era una línea de 0,82rem perdida bajo el saludo.
+  Pasa a tarjeta propia con el número a `clamp(2.4rem, 14vw, 3.6rem)` en el
+  acento. Es el único número que la app sabe de ti.
+- **La píldora «funciona sin conexión» baja del antetítulo.** Estaba ENCIMA del
+  titular, que es el patrón que hace que un titular parezca pie de foto. Ahora
+  va debajo, como lo que es: un dato sobre el producto.
+- **Saludo y títulos de herramienta** suben a la misma escala
+  (`clamp(2.1rem, 10vw, 3rem)`) con tracking apretado a -0,035em: en un titular
+  grande, el espaciado del cuerpo se lee demasiado suelto.
+- **Ajustes**: «1/3», «WebGPU» y «106 MB» son datos, no etiquetas. Van en el
+  acento y a más cuerpo, así que se leen antes que el título de su fila.
+  «Oscuro» y «Borrar» se quedan como texto normal porque no son métricas.
+- Etiquetas de sección con más aire encima que debajo: una etiqueta pertenece a
+  lo que viene después, no a lo que la precede.
+
+El acento a superficie completa sigue reservado al momento de resultado. En el
+resto se usa para el DATO, no para el contenedor — si el color pleno estuviera
+en todas partes dejaría de señalar nada.
+
 ### Pendiente
 
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y
