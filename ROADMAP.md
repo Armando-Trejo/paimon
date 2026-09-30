@@ -541,6 +541,55 @@ instancia tras un panic para que el siguiente intento arranque limpio.
 Verificado: el caso que antes reventaba ahora resuelve reescalando a 913² en
 1,3 s, y el trazado siguiente vuelve a 1600² sin problema.
 
+### Fidelidad del trazado y momento de resultado (hecho)
+
+**Fidelidad: mi fórmula de niveles partía de una premisa falsa.** Asumí que
+«niveles de posterización» equivale a «número de colores», así que sugería
+tantos niveles como tintas detectadas. No es eso: potrace divide el ESPACIO de
+color en N bandas, y con 4 bandas no se representan 4 tintas, se aplasta la
+imagen entera.
+
+Medido rasterizando el SVG de vuelta y comparándolo píxel a píxel con el
+original (error medio por canal, 0 = idéntico):
+
+| Niveles | 4 | 6 | 8 | 10 | 20 | 24 |
+|---|---|---|---|---|---|---|
+| Error | 19,6 | 13,7 | 9,1 | 4,6 | 3,3 | **1,3** |
+
+Y el coste **no se mueve**: 9 KB y ~83 ms en todos los casos, porque un logo
+tiene pocas regiones por muchas bandas que se pidan. Suavizado, detalle y
+motas resultaron irrelevantes en comparación: moverlos todos a la vez bajaba
+el error de 19,62 a 19,55.
+
+Presets a 24 niveles (16 en foto, donde el coste sí escala y de eso se encarga
+el presupuesto de memoria del motor). Sobre el logo de prueba: de 4 paths
+aplastados a **184 curvas Bézier en 8,6 KB**, reproduciendo anillo, trapecio,
+texto y barra.
+
+### Impacto visual: el momento en que la herramienta termina
+
+Referencias aportadas por el usuario (una app de podcast en violeta y una de
+fitness en lima) que comparten un idioma del que Paimon no tenía nada: **el
+acento ocupando toda la superficie en los momentos clave** y **numerales
+enormes como contenido**.
+
+`ResultBurst` es ese momento. Procesar con IA tarda entre segundos y minutos y
+al terminar la app no decía nada: la recompensa de esperar era una imagen que
+cambiaba sin avisar. Ahora entra una superficie del color de la herramienta
+con el dato a tamaño de titular — 184 curvas, 2× más píxeles, 512×512 px
+recortados.
+
+Es el **único** sitio de la app donde el acento ocupa toda la superficie, y por
+eso funciona: si estuviera en todas partes no señalaría nada. Y se anima
+porque es un evento raro (una vez por trabajo, no cien veces al día); la misma
+animación en algo frecuente sería un peaje.
+
+Detalles: curva de cajón (`cubic-bezier(0.32,0.72,0,1)`) para la entrada,
+salida más rápida que la entrada —ya te has enterado y lo que quieres es ver
+tu resultado—, entrada desde `scale(0.96)` y no desde 0, y respeto a
+`prefers-reduced-motion`. Las estadísticas del resultado suben de 1,1rem a
+escala de titular, con la primera en el color de la herramienta.
+
 ### Pendiente
 
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y

@@ -92,6 +92,9 @@
   --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
   --ease-smooth: cubic-bezier(0.25, 1, 0.5, 1);
   --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  /* Curva de cajón (Ionic/Vaul): arranca fuerte y se asienta largo. Es la que
+     hace que una superficie que entra desde abajo se sienta pesada. */
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 :root[data-theme="light"] {
@@ -848,6 +851,66 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--c-accent
 .svg-result { width: 100%; display: flex; justify-content: center; align-items: center; }
 .svg-result svg { max-width: 100%; height: auto; }
 
+/* ── El momento en que la herramienta termina ─────────────────────────────
+   Unico sitio de la app donde el acento ocupa toda la superficie. Funciona
+   precisamente porque no esta en ningun otro sitio: si el color pleno
+   estuviera en todas partes no señalaria nada. */
+.result-burst {
+  position: fixed;
+  left: 50%; bottom: calc(var(--navbar-h) + 1.25rem + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 70;
+  width: min(420px, calc(100% - 1.5rem));
+  display: flex; flex-direction: column; align-items: flex-start; gap: 0.55rem;
+  padding: 1.15rem 1.25rem 1.3rem;
+  border-radius: var(--radius-xl);
+  background: var(--burst, var(--c-accent));
+  color: var(--c-on-flat);
+  box-shadow: var(--shadow-lg);
+  cursor: pointer;
+  animation: burst-in 0.42s var(--ease-drawer) both;
+}
+/* Sale mas rapido de lo que entra: ya te has enterado, y lo que quieres es
+   ver tu resultado, no esperar a que se retire. */
+.result-burst.is-leaving { animation: burst-out 0.26s var(--ease-smooth) both; }
+
+@keyframes burst-in {
+  from { opacity: 0; transform: translateX(-50%) translateY(14px) scale(0.96); }
+  to   { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+}
+@keyframes burst-out {
+  from { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+  to   { opacity: 0; transform: translateX(-50%) translateY(10px) scale(0.98); }
+}
+
+.result-burst-mark {
+  display: grid; place-items: center;
+  width: 42px; height: 42px;
+  border-radius: var(--radius-pill);
+  background: rgba(0,0,0,0.22);
+  color: var(--c-on-flat);
+}
+.result-burst-title {
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 1.15rem; font-weight: 700; line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+/* El dato a tamaño de titular, no de nota al pie: es la recompensa de haber
+   esperado. */
+.result-burst-stat { display: flex; align-items: baseline; gap: 0.45rem; }
+.result-burst-stat strong {
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: clamp(2.2rem, 13vw, 3.4rem);
+  font-weight: 700; line-height: 0.9;
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
+}
+.result-burst-stat span { font-size: 0.8rem; font-weight: 600; opacity: 0.72; }
+
+@media (prefers-reduced-motion: reduce) {
+  .result-burst, .result-burst.is-leaving { animation: fade-in 0.2s both; }
+}
+
 /* Aviso de resultado obsoleto: el usuario ha movido un control y lo que se ve
    ya no corresponde a los ajustes. Discreto — es informacion, no un error. */
 .stale-hint {
@@ -1184,13 +1247,24 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--c-accent
 .svg-stats { display: flex; gap: 0.6rem; flex-wrap: wrap; }
 .svg-stat {
   flex: 1 1 auto;
-  display: flex; flex-direction: column; gap: 0.1rem;
-  padding: 0.6rem 0.8rem;
+  display: flex; flex-direction: column; gap: 0.15rem;
+  padding: 0.75rem 0.85rem 0.8rem;
   background: var(--c-surface-2);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
 }
-.svg-stat-value { font-family: 'Space Grotesk', sans-serif; font-size: 1.1rem; font-weight: 700; font-variant-numeric: tabular-nums; }
-.svg-stat-label { font-size: 0.68rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--c-text-3); }
+/* El dato a escala de titular. A 1,1rem leia como metadato; es el resultado
+   del trabajo y la unica forma de juzgar la calidad del trazado de un vistazo. */
+.svg-stat-value {
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: clamp(1.45rem, 6.5vw, 2rem);
+  font-weight: 700; line-height: 1;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+/* La primera estadistica es la que dice si el vector sirve: se pinta en el
+   color de la herramienta para que sea la que se lee primero. */
+.svg-stat:first-child .svg-stat-value { color: var(--c-vectorizer-flat); }
+.svg-stat-label { font-size: 0.64rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--c-text-3); }
 
 .split-view { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; align-items: start; }
 .split-view-panel { min-width: 0; padding: 0.5rem; background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--radius-md); }

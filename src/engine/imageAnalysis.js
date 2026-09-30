@@ -138,12 +138,18 @@ export async function analyzeImage(sourceUrl, sample = 200) {
     transparency,
     suggestedPreset: type,
     suggestedColorMode,
-    /* Niveles de posterización sugeridos: los que la imagen realmente usa,
-       con holgura para los degradados. Posterizar a 32 un logo de 3 tintas
-       solo añade paths y peso. */
-    suggestedColors: type === 'photo'
-      ? 12
-      : Math.max(2, Math.min(24, inkCount + (hasFlatBg ? 1 : 0) + 1)),
+    /* Niveles de posterización.
+       Aquí había una premisa falsa: que «niveles» equivale a «número de
+       colores», así que se sugerían tantos niveles como tintas detectadas. No
+       es eso — potrace divide el ESPACIO de color en N bandas, y con 4 bandas
+       no se representan 4 tintas distintas, se aplasta la imagen entera.
+       Medido sobre un logo de 4 tintas, error medio por canal contra el
+       original rasterizado de vuelta:
+         4 niveles → 19,6   ·  8 → 9,1  ·  10 → 4,6  ·  24 → 1,3
+       Y el coste no se mueve: 9 KB y ~83 ms en todos los casos, porque un
+       logo tiene pocas regiones por muchas bandas que se pidan. Para una foto
+       sí escala, y de eso se encarga el presupuesto del motor. */
+    suggestedColors: type === 'photo' ? 16 : 24,
     // Recorte: imágenes con mucho detalle (pelo, texturas) → modo calidad.
     suggestedBgModel: detail > 0.1 ? 'quality' : 'fast',
   };

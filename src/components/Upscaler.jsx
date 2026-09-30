@@ -6,6 +6,7 @@ import { isAbortError } from '../engine/abort';
 import UploadArea from './UploadArea';
 import ChipGroup from './ChipGroup';
 import ChainNext from './ChainNext';
+import ResultBurst from './ResultBurst';
 import { useHandoff } from '../workspace/useHandoff';
 
 const STATS_KEY = 'paimon_stats_count';
@@ -23,6 +24,7 @@ export default function AIUpscaler() {
   const [resultUrl, setResultUrl]     = useState(null);
   const [selectedModel, setSelectedModel] = useState('default');
   const [badgeLabels, setBadgeLabels] = useState({});
+  const [burst, setBurst]             = useState(null);
   const [showComparison, setShowComparison] = useState(false);
 
   const [origDims, setOrigDims]       = useState(null);  // { w, h }
@@ -103,6 +105,7 @@ export default function AIUpscaler() {
       setProgressPercent(100);
       setIsProcessing(false);
       setShowComparison(true);
+      setBurst(MODELS.find((m) => m.id === selectedModel)?.scale || 2);
 
       const prev = parseInt(localStorage.getItem(STATS_KEY) || '0', 10);
       localStorage.setItem(STATS_KEY, String(prev + 1));
@@ -281,6 +284,16 @@ export default function AIUpscaler() {
             )}
           </div>
         </div>
+      )}
+
+      {burst && (
+        <ResultBurst
+          accent="var(--c-upscaler-flat)"
+          title="Resolución aumentada"
+          stat={`${burst}×`}
+          statLabel="más píxeles"
+          onDone={() => setBurst(null)}
+        />
       )}
 
       {/* Con el resultado en pantalla, encadenar es la alternativa natural a

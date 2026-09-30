@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useCallback } from 'react';
 import { Download, Loader2, AlertTriangle, Layers, Sparkles, Square, Palette, Camera, SlidersHorizontal } from 'lucide-react';
 import UploadArea from './UploadArea';
 import Sheet from './Sheet';
+import ResultBurst from './ResultBurst';
 import { useHandoff } from '../workspace/useHandoff';
 import { downloadAndSaveFile } from '../utils/downloadHelper';
 import { vectorizeImage, getSvgStats } from '../engine/vectorize';
@@ -22,17 +23,19 @@ const PRESETS = {
     // Un logo suele tener pocos colores planos: posterizar poco conserva los
     // colores de marca y evita inventar tintas intermedias.
     colorMode: 'color',
-    colors: 6,
-    smoothing: 1.0,    // esquinas redondeadas donde el trazo lo pide
-    detail: 0.3,       // tolerancia holgada: menos puntos, curvas mas limpias
-    despeckle: 4,      // se come el ruido de compresion del PNG
+    // 24 bandas: con un logo cuesta lo mismo que 4 (9 KB, ~83 ms) y el error
+    // frente al original baja de 19,6 a 1,3.
+    colors: 24,
+    smoothing: 0.6,    // menos redondeo: un logo suele tener esquinas duras
+    detail: 0.2,
+    despeckle: 2,
   },
   illustration: {
     label: 'Ilustración',
     Icon: Palette,
     colorMode: 'color',
-    colors: 16,
-    smoothing: 1.0,
+    colors: 24,
+    smoothing: 0.8,
     detail: 0.2,
     despeckle: 2,
   },
@@ -42,7 +45,9 @@ const PRESETS = {
     // Vectorizar una foto siempre es estilizarla: mas niveles la acercan al
     // original a costa de peso, y por debajo de ~24 se ve como un cartel.
     colorMode: 'color',
-    colors: 32,
+    // En una foto sí escala el coste con las bandas; del tamaño resultante se
+    // encarga el presupuesto del motor, que reescala la imagen si hace falta.
+    colors: 16,
     smoothing: 0.8,
     detail: 0.15,
     despeckle: 2,
@@ -73,6 +78,9 @@ export default function Vectorizer() {
      control o pedirlo a mano: con un logo son ~50 ms y puede ser en vivo, con
      una foto a muchos niveles se va a segundo y medio y no. */
   const [lastCostMs, setLastCostMs] = useState(0);
+  /* Solo tras un trazado lanzado a mano: con el re-trazado en vivo saltaría en
+     cada movimiento del slider y dejaría de significar nada. */
+  const [burst, setBurst]           = useState(null);
 
   const abortRef     = useRef(null);   // cancela el trazado en curso
 
@@ -138,7 +146,11 @@ export default function Vectorizer() {
     }
   };
 
-  const handleVectorize = async () => {
+  /* `auto` distingue el re-trazado en vivo del que pide la persona. Antes se
+     usaba `liveRetrace`, que dice si el automático está HABILITADO, no si
+     este trazado concreto lo fue: con un logo (siempre por debajo del umbral)
+     el momento de resultado no aparecía nunca. */
+  const handleVectorize = async ({ auto = false } = {}) => {
     if (!previewUrl) return;
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -169,6 +181,10 @@ export default function Vectorizer() {
       setIsProcessing(false);
       setStale(false);
       setLastCostMs(Math.round(performance.now() - startedAt));
+      if (!auto) {
+        const st = getSvgStats(svg);
+        setBurst({ stat: st.curves.toLocaleString('es'), label: 'curvas Bézier' });
+      }
 
       const prev = parseInt(localStorage.getItem(STATS_KEY) || '0', 10);
       localStorage.setItem(STATS_KEY, String(prev + 1));
@@ -229,7 +245,7 @@ export default function Vectorizer() {
 
   useEffect(() => {
     if (!stale || !liveRetrace || isProcessing) return;
-    const t = setTimeout(() => { retraceRef.current?.(); }, 250);
+    const t = setTimeout(() => { retraceRef.current?.({ auto: true }); }, 250);
     return () => clearTimeout(t);
   }, [stale, liveRetrace, isProcessing]);
 
@@ -388,6 +404,16 @@ export default function Vectorizer() {
         </div>
       </Sheet>
 
+      {burst && (
+        <ResultBurst
+          accent="var(--c-vectorizer-flat)"
+          title="Vectorizado"
+          stat={burst.stat}
+          statLabel={burst.label}
+          onDone={() => setBurst(null)}
+        />
+      )}
+
       {/* Acción principal en la zona del pulgar, no al final del scroll */}
       {file && (
         <div className="action-dock">
@@ -396,7 +422,7 @@ export default function Vectorizer() {
               <Loader2 className="spinner" size={17} /> Vectorizando…
             </button>
           ) : !svgContent || stale ? (
-            <button className="btn-primary" onClick={handleVectorize}>
+            <button className="btn-primary" onClick={() => handleVectorize()}>
               <Layers size={17} /> {svgContent ? 'Volver a trazar' : 'Trazar a SVG'}
             </button>
           ) : (

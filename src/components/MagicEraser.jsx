@@ -10,6 +10,7 @@ import OfflineModels from './OfflineModels';
 import UploadArea from './UploadArea';
 import ChipGroup from './ChipGroup';
 import Sheet from './Sheet';
+import ResultBurst from './ResultBurst';
 import ChainNext from './ChainNext';
 import { useHandoff } from '../workspace/useHandoff';
 
@@ -64,6 +65,7 @@ export default function MagicEraser() {
   const [showComparison, setShowComparison]   = useState(false);
   const [sheetOpen, setSheetOpen]             = useState(false);
   const [badgeLabels, setBadgeLabels]         = useState({});
+  const [burst, setBurst]                     = useState(null);
 
   const [brushMode, setBrushMode] = useState('erase');
   /* Selección por toque (SlimSAM). `samPoints` acumula los toques para poder
@@ -181,6 +183,7 @@ export default function MagicEraser() {
       // El recorte tarda y la gente deja de mirar la pantalla: avisar sin
       // pantalla es justo para lo que sirve un háptico.
       notifySuccess();
+      setBurst({ w: cutoutImg.width, h: cutoutImg.height });
 
       const prev = parseInt(localStorage.getItem(STATS_KEY) || '0', 10);
       localStorage.setItem(STATS_KEY, String(prev + 1));
@@ -843,6 +846,16 @@ export default function MagicEraser() {
               ? { dataUrl, name: 'paimon-cutout.png', type: 'image/png' }
               : null;
           }}
+        />
+      )}
+
+      {burst && (
+        <ResultBurst
+          accent="var(--c-eraser-flat)"
+          title="Fondo eliminado"
+          stat={`${burst.w}×${burst.h}`}
+          statLabel="px recortados"
+          onDone={() => setBurst(null)}
         />
       )}
 
