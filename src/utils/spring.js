@@ -20,13 +20,17 @@
 const EPS_X = 0.01;   // distancia por debajo de la cual se considera llegado
 const EPS_V = 0.01;   // velocidad por debajo de la cual se considera parado
 
-export function createSpring({ response = 0.35, damping = 1, onUpdate, onRest } = {}) {
+export function createSpring({ response = 0.35, damping = 1, initial = 0, onUpdate, onRest } = {}) {
   const omega = (2 * Math.PI) / response;
   const k = omega * omega;
   const c = 2 * damping * omega;
 
-  let value = 0;
-  let target = 0;
+  /* El valor inicial se pasa por parámetro en vez de con un `set()` posterior:
+     `set()` invoca `onUpdate`, y si el muelle se crea dentro de un `useMemo`
+     eso ocurriría durante el render del componente — donde React prohíbe leer
+     refs, que es justo lo que hace el `onUpdate` de este caso. */
+  let value = initial;
+  let target = initial;
   let velocity = 0;
   let raf = 0;
   let last = 0;

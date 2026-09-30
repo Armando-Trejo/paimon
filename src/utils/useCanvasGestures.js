@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createSpring, projectMomentum, rubberband } from './spring';
 
 /**
@@ -47,21 +47,30 @@ export function useCanvasGestures({ enabled = true, onZoomChange } = {}) {
   const lastTap = useRef({ t: 0, x: 0, y: 0 });
 
   /* Los muelles se descomponen por eje a propósito: uno solo sobre la
-     distancia 2D se desincroniza cuando X e Y llevan velocidades distintas. */
-  const springs = useMemo(() => {
+     distancia 2D se desincroniza cuando X e Y llevan velocidades distintas.
+
+     Se crean de forma diferida en un ref, NO durante el render: su `onUpdate`
+     escribe en el elemento a través de `elRef`, y construirlos en el cuerpo
+     del componente significaría entregar durante el render una función que
+     lee un ref. Además, hasta que el elemento no existe no hay nada que
+     mover. */
+  const springsRef = useRef(null);
+
+  const getSprings = useCallback(() => {
+    if (springsRef.current) return springsRef.current;
     const apply = () => {
       const el = elRef.current;
-      if (!el) return;
+      const sp = springsRef.current;
+      if (!el || !sp) return;
       el.style.transform =
-        `translate3d(${springs.x.value}px, ${springs.y.value}px, 0) scale(${springs.s.value})`;
+        `translate3d(${sp.x.value}px, ${sp.y.value}px, 0) scale(${sp.s.value})`;
     };
-    const springs = {
+    springsRef.current = {
       x: createSpring({ response: 0.35, onUpdate: apply }),
       y: createSpring({ response: 0.35, onUpdate: apply }),
-      s: createSpring({ response: 0.35, onUpdate: apply }),
+      s: createSpring({ response: 0.35, initial: 1, onUpdate: apply }),
     };
-    springs.s.set(1);
-    return springs;
+    return springsRef.current;
   }, []);
 
   const publishScale = useCallback((v) => {
@@ -83,6 +92,7 @@ export function useCanvasGestures({ enabled = true, onZoomChange } = {}) {
   }, []);
 
   const settle = useCallback((vx = 0, vy = 0) => {
+    const springs = getSprings();
     const s = Math.min(MAX_SCALE, Math.max(MIN_SCALE, springs.s.value));
     const b = bounds(s);
 
@@ -102,20 +112,22 @@ export function useCanvasGestures({ enabled = true, onZoomChange } = {}) {
       springs.y.to(ty, vy);
     }
     publishScale(s);
-  }, [springs, bounds, publishScale]);
+  }, [getSprings, bounds, publishScale]);
 
   const reset = useCallback(() => {
+    const springs = getSprings();
     if (prefersReducedMotion()) {
       springs.s.set(1); springs.x.set(0); springs.y.set(0);
     } else {
       springs.s.to(1); springs.x.to(0); springs.y.to(0);
     }
     publishScale(1);
-  }, [springs, publishScale]);
+  }, [getSprings, publishScale]);
 
   useEffect(() => {
     const el = elRef.current;
     if (!el || !enabled) return;
+    const springs = getSprings();
 
     const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
     const mid  = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
@@ -217,7 +229,7 @@ export function useCanvasGestures({ enabled = true, onZoomChange } = {}) {
       el.removeEventListener('pointerup', endPointer);
       el.removeEventListener('pointercancel', endPointer);
     };
-  }, [enabled, springs, bounds, settle, reset, publishScale]);
+  }, [enabled, getSprings, bounds, settle, reset, publishScale]);
 
   /** true mientras hay dos dedos: el pincel debe ignorar esos eventos. */
   const isGesturing = useCallback(() => pointers.current.size >= 2, []);

@@ -17,7 +17,7 @@ import { useWorkspace } from './workspace/context';
 
 /* Las herramientas se cargan bajo demanda (cada una es su propio chunk: con
    imports estáticos, abrir la app para convertir un PNG descargaba también
-   jsPDF e imagetracerjs). El componente diferido y su precarga viven en
+   jsPDF y el trazador WASM). El componente diferido y su precarga viven en
    `toolCatalog.js`, que es el único sitio donde se registra una herramienta. */
 
 const VIEW_TITLES = { recent: 'Recientes', settings: 'Ajustes' };

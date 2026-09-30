@@ -4,7 +4,7 @@
   "version": "1.6.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "vite --host",
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview"
@@ -22,7 +22,7 @@
     "@huggingface/transformers": "^4.2.0",
     "@tensorflow/tfjs": "^4.11.0",
     "@upscalerjs/default-model": "^1.0.0",
-    "imagetracerjs": "^1.2.6",
+    "esm-potrace-wasm": "^0.5.1",
     "jspdf": "^2.5.1",
     "lucide-react": "^1.21.0",
     "react": "^19.2.6",

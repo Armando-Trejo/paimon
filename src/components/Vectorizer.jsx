@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { Download, Loader2, AlertTriangle, Layers, Sparkles, Square, Palette, Camera } from 'lucide-react';
+import { Download, Loader2, AlertTriangle, Layers, Sparkles, Square, Palette, Camera, SlidersHorizontal } from 'lucide-react';
 import UploadArea from './UploadArea';
+import Sheet from './Sheet';
 import { useHandoff } from '../workspace/useHandoff';
 import { downloadAndSaveFile } from '../utils/downloadHelper';
 import { vectorizeImage, getSvgStats } from '../engine/vectorize';
@@ -11,34 +12,35 @@ const STATS_KEY = 'paimon_stats_count';
 
 const PRESETS = {
   logo: {
-    label: 'Logo Simple',
+    label: 'Logo',
     Icon: Square,
-    colorMode: 'monochrome',
-    colors: 2,
-    blurRadius: 1,
-    ltres: 0.5,
-    qtres: 0.5,
-    pathomit: 20,
+    // Un logo suele tener pocos colores planos: posterizar poco conserva los
+    // colores de marca y evita inventar tintas intermedias.
+    colorMode: 'color',
+    colors: 6,
+    smoothing: 1.0,    // esquinas redondeadas donde el trazo lo pide
+    detail: 0.3,       // tolerancia holgada: menos puntos, curvas mas limpias
+    despeckle: 4,      // se come el ruido de compresion del PNG
   },
   illustration: {
     label: 'Ilustración',
     Icon: Palette,
     colorMode: 'color',
     colors: 16,
-    blurRadius: 1,
-    ltres: 1,
-    qtres: 1,
-    pathomit: 8,
+    smoothing: 1.0,
+    detail: 0.2,
+    despeckle: 2,
   },
   photo: {
     label: 'Fotografía',
     Icon: Camera,
+    // Vectorizar una foto siempre es estilizarla: mas niveles la acercan al
+    // original a costa de peso, y por debajo de ~24 se ve como un cartel.
     colorMode: 'color',
-    colors: 48,
-    blurRadius: 0,
-    ltres: 0.5,
-    qtres: 0.5,
-    pathomit: 3,
+    colors: 32,
+    smoothing: 0.8,
+    detail: 0.15,
+    despeckle: 2,
   },
 };
 
@@ -56,10 +58,10 @@ export default function Vectorizer() {
   const [colorMode, setColorMode]   = useState('color');
   const [monoColor, setMonoColor]   = useState('#000000');
   const [colors, setColors]         = useState(16);
-  const [blurRadius, setBlurRadius] = useState(0);
-  const [ltres, setLtres]           = useState(1);
-  const [qtres, setQtres]           = useState(1);
-  const [pathomit, setPathomit]     = useState(8);
+  const [smoothing, setSmoothing]   = useState(1);
+  const [detail, setDetail]         = useState(0.2);
+  const [despeckle, setDespeckle]   = useState(2);
+  const [sheetOpen, setSheetOpen]   = useState(false);
 
   const abortRef     = useRef(null);   // cancela el trazado en curso
 
@@ -67,10 +69,9 @@ export default function Vectorizer() {
     const p = PRESETS[key];
     setColorMode(p.colorMode);
     setColors(p.colors);
-    setBlurRadius(p.blurRadius);
-    setLtres(p.ltres);
-    setQtres(p.qtres);
-    setPathomit(p.pathomit);
+    setSmoothing(p.smoothing);
+    setDetail(p.detail);
+    setDespeckle(p.despeckle);
   };
 
   // Revoca el object URL anterior: sin esto cada imagen cargada quedaba
@@ -126,10 +127,9 @@ export default function Vectorizer() {
         colorMode,
         colors,
         monoColor,
-        blurRadius,
-        ltres,
-        qtres,
-        pathomit,
+        smoothing,
+        detail,
+        despeckle,
         signal,
         onProgress: (_pct, phase) => { if (!signal.aborted && phase) setProgressText(phase); },
       });
@@ -188,7 +188,7 @@ export default function Vectorizer() {
     <div className="tool-workspace">
       <div className="tool-workspace-header">
         <h2>Vectorizer</h2>
-        <p>Convierte imágenes a SVG escalable. Control fino de color, suavizado y ruido.</p>
+        <p>Convierte imágenes a SVG con curvas Bézier reales, editables en Illustrator o Figma.</p>
       </div>
 
       {!file && <UploadArea onFile={handleFile} />}
@@ -198,141 +198,131 @@ export default function Vectorizer() {
       )}
 
       {file && (
-        <div className="vectorizer-layout">
-          {/* Controls sidebar */}
-          <div className="controls-sidebar brutalist-card">
-            
-            {/* Auto-detección */}
-            {detected && (
-              <div className="auto-detect-hint" title="Preset aplicado automáticamente">
-                <Sparkles size={13} />
-                <span>Detectado: <strong>{typeLabel(detected.type)}</strong> — preset aplicado</span>
+        <div className="tool-stage">
+          {/* EL RESULTADO PRIMERO. Antes venian siete grupos de controles —
+              562px en un movil— y la vista previa empezaba en y=741, o sea
+              fuera de pantalla: se subia una imagen y no se veia, se trazaba y
+              tampoco. Los controles finos se han ido a una hoja inferior. */}
+          {!svgContent ? (
+            <div className="preview-box stage-preview">
+              <img src={previewUrl} alt="Original" />
+              {isProcessing && (
+                <div className="loading-overlay">
+                  <Loader2 className="spinner" size={44} />
+                  <p>{progressText || 'Calculando curvas…'}</p>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              <div className="split-view">
+                <div className="split-view-panel">
+                  <span className="split-view-label">Original</span>
+                  <img src={previewUrl} alt="Original" />
+                </div>
+                <div className="split-view-panel">
+                  <span className="split-view-label">Vector SVG</span>
+                  <div className="svg-result" dangerouslySetInnerHTML={{ __html: svgContent }} />
+                </div>
               </div>
-            )}
 
-            {/* Presets */}
-            <div className="control-group">
-              <label>Preset</label>
-              <div className="preset-buttons">
-                {Object.entries(PRESETS).map(([key, p]) => (
-                  <button
-                    key={key}
-                    className={`preset-btn${detected?.type === key ? ' active' : ''}`}
-                    onClick={() => { applyPreset(key); setDetected({ type: key }); }}
-                  >
-                    <p.Icon size={15} /> {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Mode */}
-            <div className="control-group">
-              <label>Modo de color</label>
-              <select value={colorMode} onChange={(e) => setColorMode(e.target.value)} className="brutalist-input">
-                <option value="color">Multicolor (automático)</option>
-                <option value="monochrome">A una tinta (logos)</option>
-              </select>
-            </div>
-
-            {colorMode === 'monochrome' && (
-              <div className="control-group">
-                <label>Color de tinta</label>
-                <input type="color" value={monoColor}
-                  onChange={(e) => setMonoColor(e.target.value)}
-                  className="color-picker" />
-              </div>
-            )}
-
-            {colorMode === 'color' && (
-              <div className="control-group">
-                <label>Cantidad de colores <span>{colors}</span></label>
-                <input type="range" min="2" max="64" value={colors}
-                  onChange={(e) => setColors(Number(e.target.value))}
-                  className="brutalist-slider" />
-              </div>
-            )}
-
-            <div className="control-group">
-              <label>Suavizado <span>{blurRadius}</span></label>
-              <input type="range" min="0" max="5" step="1" value={blurRadius}
-                onChange={(e) => setBlurRadius(Number(e.target.value))}
-                className="brutalist-slider" />
-            </div>
-
-            <div className="control-group">
-              <label>Tolerancia · rectas <span>{ltres}</span></label>
-              <input type="range" min="0.1" max="5" step="0.1" value={ltres}
-                onChange={(e) => setLtres(Number(e.target.value))}
-                className="brutalist-slider" />
-            </div>
-
-            <div className="control-group">
-              <label>Tolerancia · curvas <span>{qtres}</span></label>
-              <input type="range" min="0.1" max="5" step="0.1" value={qtres}
-                onChange={(e) => setQtres(Number(e.target.value))}
-                className="brutalist-slider" />
-            </div>
-
-            <div className="control-group">
-              <label>Eliminar ruido <span>{pathomit}</span></label>
-              <input type="range" min="0" max="64" step="1" value={pathomit}
-                onChange={(e) => setPathomit(Number(e.target.value))}
-                className="brutalist-slider" />
-            </div>
-          </div>
-
-          {/* Preview area */}
-          <div className="preview-area">
-            {!svgContent ? (
-              <div className="preview-box" style={{ position: 'relative' }}>
-                <img src={previewUrl} alt="Original" />
-                {isProcessing && (
-                  <div className="loading-overlay">
-                    <Loader2 className="spinner" size={44} />
-                    <p>{progressText || 'Calculando vectores…'}</p>
+              {svgStats && (
+                <div className="svg-stats">
+                  <div className="svg-stat">
+                    <span className="svg-stat-value">{svgStats.curves}</span>
+                    <span className="svg-stat-label">Curvas Bézier</span>
                   </div>
-                )}
-              </div>
-            ) : (
-              <div>
-                {/* Split view */}
-                <div className="split-view">
-                  <div className="split-view-panel">
-                    <span className="split-view-label">Original</span>
-                    <img src={previewUrl} alt="Original" />
+                  <div className="svg-stat">
+                    <span className="svg-stat-value">{svgStats.paths}</span>
+                    <span className="svg-stat-label">Paths</span>
                   </div>
-                  <div className="split-view-panel">
-                    <span className="split-view-label">Vector SVG</span>
-                    <div
-                      dangerouslySetInnerHTML={{ __html: svgContent }}
-                      style={{ width: '100%', display: 'flex', justifyContent: 'center', alignItems: 'center' }}
-                    />
+                  <div className="svg-stat">
+                    <span className="svg-stat-value">{svgStats.size}</span>
+                    <span className="svg-stat-label">Tamaño</span>
                   </div>
                 </div>
+              )}
+            </>
+          )}
 
-                {/* Stats */}
-                {svgStats && (
-                  <div className="svg-stats">
-                    <div className="svg-stat">
-                      <span className="svg-stat-value">{svgStats.paths}</span>
-                      <span className="svg-stat-label">Paths SVG</span>
-                    </div>
-                    <div className="svg-stat">
-                      <span className="svg-stat-value">{svgStats.size}</span>
-                      <span className="svg-stat-label">Tamaño</span>
-                    </div>
-                    <div className="svg-stat">
-                      <span className="svg-stat-value">{colorMode === 'monochrome' ? 1 : colors}</span>
-                      <span className="svg-stat-label">Colores</span>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
+          {/* Lo unico que se toca a menudo: el preset. En una fila, bajo el
+              resultado, para poder cambiarlo y volver a trazar viendo ambos. */}
+          <div className="stage-controls">
+            <div className="chip-group" role="radiogroup" aria-label="Preset">
+              {Object.entries(PRESETS).map(([key, p]) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="radio"
+                  aria-checked={detected?.type === key}
+                  className={`chip${detected?.type === key ? ' active' : ''}`}
+                  onClick={() => { applyPreset(key); setDetected({ type: key }); }}
+                >
+                  <p.Icon size={13} /> {p.label}
+                </button>
+              ))}
+            </div>
+            <button
+              className="btn-tool"
+              onClick={() => setSheetOpen(true)}
+              title="Ajustes de trazado"
+              aria-label="Ajustes de trazado"
+            >
+              <SlidersHorizontal size={18} />
+            </button>
           </div>
+
+          {detected && (
+            <p className="auto-detect-hint">
+              <Sparkles size={13} />
+              <span>Detectado: <strong>{typeLabel(detected.type)}</strong> — preset aplicado</span>
+            </p>
+          )}
         </div>
       )}
+
+      {/* Ajustes finos: fuera del camino hasta que hacen falta. */}
+      <Sheet open={sheetOpen} title="Ajustes de trazado" onClose={() => setSheetOpen(false)}>
+        <div className="control-group">
+          <label>Modo de color</label>
+          <select value={colorMode} onChange={(e) => setColorMode(e.target.value)} className="brutalist-input">
+            <option value="color">Multicolor</option>
+            <option value="monochrome">A una tinta (logos)</option>
+          </select>
+        </div>
+
+        {colorMode === 'monochrome' ? (
+          <div className="control-group">
+            <label>Color de tinta</label>
+            <input type="color" value={monoColor}
+              onChange={(e) => setMonoColor(e.target.value)} className="color-picker" />
+          </div>
+        ) : (
+          <div className="control-group">
+            <label>Niveles de color <span>{colors}</span></label>
+            <input type="range" min="2" max="64" step="1" value={colors}
+              onChange={(e) => setColors(Number(e.target.value))} className="brutalist-slider" />
+          </div>
+        )}
+
+        <div className="control-group">
+          <label>Redondeo de esquinas <span>{smoothing.toFixed(2)}</span></label>
+          <input type="range" min="0" max="1.334" step="0.02" value={smoothing}
+            onChange={(e) => setSmoothing(Number(e.target.value))} className="brutalist-slider" />
+        </div>
+
+        <div className="control-group">
+          <label>Fidelidad al contorno <span>{detail.toFixed(2)}</span></label>
+          <input type="range" min="0.05" max="2" step="0.05" value={detail}
+            onChange={(e) => setDetail(Number(e.target.value))} className="brutalist-slider" />
+        </div>
+
+        <div className="control-group">
+          <label>Eliminar motas <span>{despeckle}</span></label>
+          <input type="range" min="0" max="64" step="1" value={despeckle}
+            onChange={(e) => setDespeckle(Number(e.target.value))} className="brutalist-slider" />
+        </div>
+      </Sheet>
 
       {/* Acción principal en la zona del pulgar, no al final del scroll */}
       {file && (

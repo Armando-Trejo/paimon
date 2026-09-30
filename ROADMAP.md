@@ -454,9 +454,58 @@ navegador estaba oculto y ahí `requestAnimationFrame` no dispara ni un frame,
 así que ninguna animación de muelle corre. La matemática del muelle sí se
 verificó aparte, sustituyendo rAF por un reloj de `setTimeout`.
 
+### Vectorizer: motor nuevo y resultado primero (hecho)
+
+Salió de una prueba real del usuario: «no veo el resultado a menos que haga
+scroll, además el resultado es deficiente». Las dos cosas eran ciertas y
+medibles.
+
+**Calidad — imagetracerjs no traza curvas, traza polilíneas.** Medido sobre un
+círculo perfecto de 400×400:
+
+| Motor | Curvas | Rectas |
+|---|---|---|
+| imagetracerjs, preset «Logo» que la app aplicaba sola | 2 | **222** |
+| imagetracerjs, mejor ajuste posible de `qtres` | 24 | 168 |
+| **Potrace WASM** | **39** | 25 · 64 ms |
+
+Aflojar tolerancias no lo arregla: es el límite del algoritmo. Un círculo de
+222 segmentos rectos pesa más, se ve facetado al ampliar y es imposible de
+editar en Illustrator o Figma — lo contrario de para qué se vectoriza un logo.
+
+Sobre el logo de prueba completo, el cambio de motor da **123 curvas Bézier y
+33 paths conservando los colores**, frente a **4 paths aplastados a una sola
+tinta** (el preset «Logo» forzaba monocromo y destruía cualquier logo de más de
+un color).
+
+- **VTracer se descartó tras probarlo**, no por decisión de diseño: el paquete
+  `vtracer-wasm` (0.1.0) lanza un panic «unreachable» con cualquier entrada,
+  incluso con configuración vacía. Queda cerrada la deuda que venía de Fase 0.
+- Potrace resultó además ~40× más rápido, así que se retiró el Web Worker que
+  existía solo porque imagetracerjs es síncrono y congelaba la interfaz.
+- Los controles pasan al vocabulario de potrace: redondeo de esquinas
+  (`alphamax`), fidelidad al contorno (`opttolerance`), eliminar motas
+  (`turdsize`) y niveles de color (posterización).
+- Fuera `imagetracerjs`; el chunk del Vectorizer baja de 32 kB a 11,6 kB.
+
+**UX — el resultado estaba fuera de pantalla.** Medido en un móvil de 375×812:
+siete grupos de controles ocupaban **562px** y la vista previa empezaba en
+**y=741**, es decir, debajo del borde inferior. Se subía una imagen y no se
+veía; se trazaba y tampoco.
+
+- Resultado arriba, presets en una fila bajo él, y los ajustes finos en la hoja
+  inferior (el patrón que ya funcionaba en el Magic Eraser).
+- El comparador pasa a dos columnas también en móvil: apilado duplicaba el alto
+  y devolvía el scroll que este cambio venía a quitar. Comparar es ver las dos
+  cosas a la vez.
+- Nueva estadística **«Curvas Bézier»**, que es justo lo que distingue un vector
+  utilizable de una polilínea con muchos puntos.
+
+Resultado: vista previa de y=741 a **y=163**, y el scroll total de 1132px a
+**812px** — exactamente el alto de la pantalla, sin scroll.
+
 ### Pendiente
 
-- **VTracer WASM** en el Vectorizer (sigue en `imagetracerjs`).
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y
   tamaño razonable; Swin2SR cubre el caso por ahora.
 - **Procesado por lotes**: aplicar la misma operación a varias imágenes.

@@ -1,108 +1,58 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // src/engine/vectorize.js
-// Motor de vectorización (raster → SVG).
+// Motor de vectorización (raster → SVG), sobre Potrace compilado a WebAssembly.
 //
-// Backend actual: imagetracerjs, ejecutado en un WEB WORKER para no congelar la
-// UI (imagetracerjs es 100% síncrono). Si el worker no está disponible, hace
-// fallback automático al hilo principal.
+// ── Por qué se cambió imagetracerjs ─────────────────────────────────────────
 //
-// NOTA: aquí había una rama muerta que hacía `import('vectortracer')` detrás de
-// un flag en false. El `@vite-ignore` no evitaba que Vite intentara resolver el
-// especificador, así que el servidor de desarrollo (`npm run dev`) fallaba con
-// "Failed to resolve import". Se ha eliminado: la migración real a VTracer /
-// potrace WASM se hará instalando el paquete, no dejando el hueco preparado.
+// imagetracerjs no traza curvas: traza polilíneas. Medido sobre un círculo
+// perfecto de 400×400, con el preset «Logo» que la app aplicaba sola:
 //
-// Mejoras respecto a la versión anterior:
-//  - Preprocesado con reescalado (imágenes grandes → más rápido y limpio en móvil).
-//  - Vectorización en Web Worker (UI fluida durante el proceso).
-//  - API basada en Promise con callback de progreso.
-//  - Optimización del SVG: añade viewBox para escalado responsive y nítido.
+//   imagetracerjs · preset Logo  →   2 curvas, 222 rectas
+//   imagetracerjs · mejor ajuste →  24 curvas, 168 rectas
+//   potrace                      →  39 curvas,  25 rectas   (64 ms)
+//
+// Aflojar `qtres` no lo arregla: es el límite del algoritmo. Un círculo hecho
+// de 222 segmentos rectos pesa más, se ve facetado al ampliar y es imposible
+// de editar en Illustrator o Figma — justo lo contrario de para qué se
+// vectoriza un logo.
+//
+// Potrace es el trazador de referencia (el que usa Inkscape) y emite Béziers
+// cúbicas reales. Además resultó ~40× más rápido en la misma imagen, así que
+// se ha podido retirar el Web Worker que existía solo porque imagetracerjs es
+// síncrono y congelaba la interfaz durante segundos.
+//
+// VTracer, que era el candidato del roadmap, se descartó tras probarlo: el
+// paquete `vtracer-wasm` (0.1.0) lanza un panic «unreachable» con cualquier
+// entrada, incluso con la configuración vacía.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import ImageTracer from 'imagetracerjs';
-import { AbortError, throwIfAborted, isAbortError } from './abort';
+import { throwIfAborted } from './abort';
 
-function hexToRgba(hex) {
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
-  return { r, g, b, a: 255 };
-}
+let _ready = null;
 
-// ── Web Worker (lazy) ────────────────────────────────────────────────────────
-let _worker = null;
-let _workerBroken = false;
-
-function getWorker() {
-  if (_worker || _workerBroken) return _worker;
-  try {
-    _worker = new Worker(new URL('./vectorize.worker.js', import.meta.url), { type: 'module' });
-    _worker.addEventListener('error', () => { _workerBroken = true; });
-  } catch {
-    _workerBroken = true;
-    _worker = null;
+/** Carga e inicializa el WASM una sola vez. */
+async function getPotrace() {
+  if (!_ready) {
+    _ready = import('esm-potrace-wasm').then(async (mod) => {
+      await mod.init();
+      return mod;
+    }).catch((e) => { _ready = null; throw e; });
   }
-  return _worker;
-}
-
-/** Traza en el worker. Rechaza si no hay worker o falla (para hacer fallback). */
-function traceInWorker(imageData, options, signal) {
-  return new Promise((resolve, reject) => {
-    const worker = getWorker();
-    if (!worker) return reject(new Error('worker no disponible'));
-
-    const id = Math.random().toString(36).slice(2);
-    const timeout = setTimeout(() => { cleanup(); reject(new Error('worker timeout')); }, 60000);
-
-    // imagetracerjs es síncrono dentro del worker, así que no se puede
-    // interrumpir a mitad de trazado. Lo que sí se hace es matar el worker: la
-    // pestaña recupera el hilo de inmediato y el siguiente uso crea uno nuevo.
-    const onAbort = () => {
-      cleanup();
-      try { worker.terminate(); } catch { /* noop */ }
-      _worker = null;
-      reject(new AbortError());
-    };
-
-    function cleanup() {
-      clearTimeout(timeout);
-      signal?.removeEventListener('abort', onAbort);
-      worker.removeEventListener('message', onMsg);
-      worker.removeEventListener('error', onErr);
-    }
-
-    if (signal?.aborted) return onAbort();
-    signal?.addEventListener('abort', onAbort);
-    function onMsg(e) {
-      if (e.data?.id !== id) return;
-      cleanup();
-      if (e.data.error) reject(new Error(e.data.error));
-      else resolve(e.data.svg);
-    }
-    function onErr(err) { cleanup(); _workerBroken = true; reject(err); }
-
-    worker.addEventListener('message', onMsg);
-    worker.addEventListener('error', onErr);
-    // Se envía una copia del buffer (structured clone) para poder hacer fallback.
-    worker.postMessage({
-      id,
-      data: imageData.data,
-      width: imageData.width,
-      height: imageData.height,
-      options,
-    });
-  });
+  return _ready;
 }
 
 /**
- * Carga la imagen y la reescala si supera maxSide (lado más largo).
- * Devuelve ImageData listo para trazar + dimensiones finales.
+ * Carga la imagen en un canvas, reescalando si es enorme.
+ *
+ * Potrace trabaja sobre el mapa de bits: a más píxeles, más contornos y más
+ * peso de SVG, sin ganancia visible. 1600px de lado mayor es de sobra para
+ * cualquier logo o ilustración.
  */
-async function loadImageData(sourceUrl, maxSide = 1600) {
+async function loadCanvas(sourceUrl, maxSide = 1600) {
   const img = new Image();
   await new Promise((res, rej) => {
     img.onload = res;
-    img.onerror = rej;
+    img.onerror = () => rej(new Error('La imagen no se pudo leer.'));
     img.src = sourceUrl;
   });
 
@@ -110,15 +60,15 @@ async function loadImageData(sourceUrl, maxSide = 1600) {
   let h = img.naturalHeight || img.height;
   const longest = Math.max(w, h);
   const scale = longest > maxSide ? maxSide / longest : 1;
-  w = Math.round(w * scale);
-  h = Math.round(h * scale);
+  w = Math.max(1, Math.round(w * scale));
+  h = Math.max(1, Math.round(h * scale));
 
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(img, 0, 0, w, h);
-  return { imageData: ctx.getImageData(0, 0, w, h), width: w, height: h };
+  return { canvas, width: w, height: h };
 }
 
 /** Añade viewBox si falta → SVG escalable y nítido a cualquier tamaño. */
@@ -133,17 +83,24 @@ function optimizeSvg(svg, width, height) {
   return svg;
 }
 
+/** Recolorea un SVG de una sola tinta al color elegido. */
+function applyMonoColor(svg, hex) {
+  return svg
+    .replace(/fill="[^"]*"/g, `fill="${hex}"`)
+    .replace(/fill:\s*[^;"]+/g, `fill:${hex}`);
+}
+
 /**
  * Vectoriza una imagen a SVG.
+ *
  * @param {string} sourceUrl  URL (blob/data) de la imagen.
  * @param {object} opts
  * @param {'color'|'monochrome'} opts.colorMode
- * @param {number} opts.colors
+ * @param {number} opts.colors      niveles de posterización (2..64)
  * @param {string} opts.monoColor   hex, p. ej. '#000000'
- * @param {number} opts.blurRadius
- * @param {number} opts.ltres
- * @param {number} opts.qtres
- * @param {number} opts.pathomit
+ * @param {number} opts.smoothing   0..1.334 — redondeo de esquinas (alphamax)
+ * @param {number} opts.detail      0.05..2 — tolerancia de curva (opttolerance)
+ * @param {number} opts.despeckle   px² por debajo de los cuales se descarta
  * @param {(pct:number, phase:string)=>void} [opts.onProgress]
  * @param {AbortSignal} [opts.signal]
  * @returns {Promise<{svg:string, width:number, height:number}>}
@@ -151,61 +108,55 @@ function optimizeSvg(svg, width, height) {
 export async function vectorizeImage(sourceUrl, opts) {
   const {
     colorMode = 'color',
-    colors = 16,
+    colors = 8,
     monoColor = '#000000',
-    blurRadius = 0,
-    ltres = 1,
-    qtres = 1,
-    pathomit = 8,
+    smoothing = 1,
+    detail = 0.2,
+    despeckle = 2,
     onProgress,
     signal,
   } = opts || {};
 
   onProgress?.(10, 'Preparando imagen…');
   throwIfAborted(signal);
-  const { imageData, width, height } = await loadImageData(sourceUrl);
+  const { canvas, width, height } = await loadCanvas(sourceUrl);
   throwIfAborted(signal);
 
-  // Backend por defecto: imagetracerjs sobre el ImageData ya preprocesado.
-  onProgress?.(40, 'Calculando vectores…');
-  const options = {
-    colors: colorMode === 'monochrome' ? 2 : colors,
-    blurradius: blurRadius,
-    ltres,
-    qtres,
-    pathomit,
-    roundcoords: 1,
-    desc: false,
-    pal: colorMode === 'monochrome'
-      ? [{ r: 255, g: 255, b: 255, a: 0 }, hexToRgba(monoColor)]
-      : null,
-  };
+  onProgress?.(35, 'Cargando trazador…');
+  const { potrace } = await getPotrace();
+  throwIfAborted(signal);
 
-  let svg;
-  try {
-    // Preferimos el Web Worker (UI fluida).
-    svg = await traceInWorker(imageData, options, signal);
-  } catch (err) {
-    // Una cancelación no debe caer al fallback: eso volvería a trazar la imagen
-    // entera en el hilo principal justo después de que el usuario la cancelara.
-    if (isAbortError(err)) throw err;
-    // Fallback: hilo principal (bloquea brevemente, pero siempre funciona).
-    console.warn('[vectorize] worker no disponible, hilo principal:', err?.message);
-    svg = ImageTracer.imagedataToSVG(imageData, options);
-  }
+  onProgress?.(55, 'Calculando curvas…');
+  const isColor = colorMode === 'color';
+  let svg = await potrace(canvas, {
+    turdsize: Math.max(0, Math.round(despeckle)),
+    turnpolicy: 4,                 // «mayoría»: el que mejor resuelve el ruido
+    alphamax: Math.max(0, Math.min(1.334, smoothing)),
+    opticurve: 1,                  // fusiona segmentos en curvas más largas
+    opttolerance: Math.max(0.05, detail),
+    extractcolors: isColor,
+    // Potrace es un trazador binario: el color sale de posterizar y trazar una
+    // capa por nivel. Más niveles = más fiel y más pesado.
+    posterizelevel: isColor ? Math.max(2, Math.min(64, Math.round(colors))) : 2,
+    posterizationalgorithm: 0,
+  });
+  throwIfAborted(signal);
+
+  if (!isColor) svg = applyMonoColor(svg, monoColor);
 
   onProgress?.(90, 'Optimizando SVG…');
-  throwIfAborted(signal);
   return { svg: optimizeSvg(svg, width, height), width, height };
 }
 
 /** Estadísticas rápidas del SVG generado. */
 export function getSvgStats(svgString) {
   if (!svgString) return null;
-  const pathMatches = svgString.match(/<path/g) || [];
   const bytes = new Blob([svgString]).size;
   return {
-    paths: pathMatches.length,
+    paths: (svgString.match(/<path/g) || []).length,
+    // Curvas de Bézier reales, que es lo que distingue un vector utilizable de
+    // una polilínea con muchos puntos.
+    curves: (svgString.match(/[cCsS]/g) || []).length,
     size: bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`,
   };
 }

@@ -830,6 +830,24 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--c-accent
 .upload-hint { font-size: 0.78rem !important; font-weight: 400 !important; color: var(--c-text-2); }
 .hidden-input { display: none; }
 
+/* ── Escenario de herramienta: el resultado manda ─────────────────────────
+   El vectorizador ponia siete grupos de controles ANTES de la vista previa:
+   562px en un movil, con el resultado empezando fuera de pantalla. Este
+   bloque invierte el orden — resultado arriba, un solo control a mano, y el
+   resto en la hoja inferior. */
+.tool-stage { display: flex; flex-direction: column; gap: 0.9rem; }
+.stage-preview { position: relative; }
+.stage-controls {
+  display: flex; align-items: center; gap: 0.5rem;
+}
+.stage-controls .chip-group { flex: 1; min-width: 0; }
+.stage-controls .chip { display: inline-flex; align-items: center; gap: 0.35rem; }
+.stage-controls .btn-tool { flex: 0 0 auto; }
+
+/* El SVG resultante se centra y nunca desborda su panel. */
+.svg-result { width: 100%; display: flex; justify-content: center; align-items: center; }
+.svg-result svg { max-width: 100%; height: auto; }
+
 /* ── Encadenado: «Continuar en …» ─────────────────────────────────────────
    Va junto a la accion de guardar, nunca en su lugar: encadenar es lo
    anadido, guardar sigue siendo lo que la mayoria viene a hacer. Por eso son
@@ -1167,8 +1185,8 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--c-accent
 .svg-stat-value { font-family: 'Space Grotesk', sans-serif; font-size: 1.1rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .svg-stat-label { font-size: 0.68rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--c-text-3); }
 
-.split-view { display: grid; gap: 0.6rem; }
-.split-view-panel { padding: 0.5rem; background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--radius-md); }
+.split-view { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; align-items: start; }
+.split-view-panel { min-width: 0; padding: 0.5rem; background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--radius-md); }
 .split-view-label { margin-bottom: 0.35rem; font-size: 0.7rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--c-text-3); }
 
 .auto-detect-hint {
@@ -1278,7 +1296,7 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--c-accent
   .tool-card--wide .tool-content p { display: -webkit-box; }
   .nav-scrim { display: none; }
   .vectorizer-layout { display: grid; grid-template-columns: 340px 1fr; align-items: start; }
-  .split-view { grid-template-columns: 1fr 1fr; }
+
   /* En escritorio hay sitio de sobra: las barras flotantes vuelven al flujo */
   .bottom-nav {
     position: static; transform: none;
