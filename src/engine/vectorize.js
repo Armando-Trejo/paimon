@@ -42,6 +42,33 @@ async function getPotrace() {
 }
 
 /**
+ * Tira la instancia de WASM. Tras un panic (típicamente por memoria) el módulo
+ * queda con `exit(2)` y TODA llamada posterior falla: sin esto, un solo trazado
+ * demasiado grande dejaba la herramienta inservible hasta recargar la app.
+ */
+function resetPotrace() {
+  _ready = null;
+}
+
+/**
+ * Presupuesto de píxeles × niveles de posterización.
+ *
+ * Potrace traza una capa binaria por nivel, así que el coste y la memoria
+ * escalan con el producto de los dos, no con cada uno por separado. Medido:
+ * 1600² con 32 niveles pasa (1,4 s, 2,4 MB de SVG); con 48 revienta con
+ * «Out of memory». El presupuesto va por debajo de ese punto porque un móvil
+ * tiene bastante menos margen que este escritorio.
+ */
+const TRACE_BUDGET = 40e6;
+
+/** Lado máximo admisible para un número de niveles dado. */
+function maxSideFor(levels) {
+  const side = Math.sqrt(TRACE_BUDGET / Math.max(1, levels));
+  // Nunca por debajo de 512: preferimos un SVG grande a uno inservible.
+  return Math.max(512, Math.min(1600, Math.round(side)));
+}
+
+/**
  * Carga la imagen en un canvas, reescalando si es enorme.
  *
  * Potrace trabaja sobre el mapa de bits: a más píxeles, más contornos y más
@@ -119,7 +146,9 @@ export async function vectorizeImage(sourceUrl, opts) {
 
   onProgress?.(10, 'Preparando imagen…');
   throwIfAborted(signal);
-  const { canvas, width, height } = await loadCanvas(sourceUrl);
+  const isColor = colorMode === 'color';
+  const levels = isColor ? Math.max(2, Math.min(64, Math.round(colors))) : 2;
+  const { canvas, width, height } = await loadCanvas(sourceUrl, maxSideFor(levels));
   throwIfAborted(signal);
 
   onProgress?.(35, 'Cargando trazador…');
@@ -127,19 +156,31 @@ export async function vectorizeImage(sourceUrl, opts) {
   throwIfAborted(signal);
 
   onProgress?.(55, 'Calculando curvas…');
-  const isColor = colorMode === 'color';
-  let svg = await potrace(canvas, {
-    turdsize: Math.max(0, Math.round(despeckle)),
-    turnpolicy: 4,                 // «mayoría»: el que mejor resuelve el ruido
-    alphamax: Math.max(0, Math.min(1.334, smoothing)),
-    opticurve: 1,                  // fusiona segmentos en curvas más largas
-    opttolerance: Math.max(0.05, detail),
-    extractcolors: isColor,
-    // Potrace es un trazador binario: el color sale de posterizar y trazar una
-    // capa por nivel. Más niveles = más fiel y más pesado.
-    posterizelevel: isColor ? Math.max(2, Math.min(64, Math.round(colors))) : 2,
-    posterizationalgorithm: 0,
-  });
+  let svg;
+  try {
+    svg = await potrace(canvas, {
+      turdsize: Math.max(0, Math.round(despeckle)),
+      turnpolicy: 4,               // «mayoría»: el que mejor resuelve el ruido
+      alphamax: Math.max(0, Math.min(1.334, smoothing)),
+      opticurve: 1,                // fusiona segmentos en curvas más largas
+      opttolerance: Math.max(0.05, detail),
+      extractcolors: isColor,
+      // Potrace es un trazador binario: el color sale de posterizar y trazar
+      // una capa por nivel. Más niveles = más fiel y más pesado.
+      posterizelevel: levels,
+      posterizationalgorithm: 0,
+    });
+  } catch (err) {
+    resetPotrace();
+    const msg = String(err?.message || err);
+    if (/memory|exit\(/i.test(msg)) {
+      throw new Error(
+        'La imagen es demasiado grande para tantos niveles de color. Baja los niveles en los ajustes.',
+        { cause: err }
+      );
+    }
+    throw err;
+  }
   throwIfAborted(signal);
 
   if (!isColor) svg = applyMonoColor(svg, monoColor);

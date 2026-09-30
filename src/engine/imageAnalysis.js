@@ -53,12 +53,23 @@ export async function analyzeImage(sourceUrl, sample = 200) {
   let satSum = 0;
   let transparentPx = 0;
 
+  /* Histograma de tintas, aparte del recuento grueso de colores.
+     El recuento de arriba incluye el antialiasing: un logo de UNA tinta sobre
+     blanco genera decenas de grises de borde y parece multicolor. Aquí se
+     cuentan solo los colores con peso real (>1,5% de los píxeles opacos),
+     que es lo que de verdad es una tinta de marca. */
+  const inkHist = new Map();
+  let opaquePx = 0;
+
   for (let p = 0; p < n; p++) {
     const i = p * 4;
     const r = data[i], g = data[i + 1], b = data[i + 2], a = data[i + 3];
-    if (a < 16) transparentPx++;
+    if (a < 16) { transparentPx++; continue; }
+    opaquePx++;
     // Cuantización a 3 bits por canal → hasta 512 "colores".
-    buckets.add(((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5));
+    const key = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5);
+    buckets.add(key);
+    inkHist.set(key, (inkHist.get(key) || 0) + 1);
     const max = Math.max(r, g, b);
     const min = Math.min(r, g, b);
     satSum += max === 0 ? 0 : (max - min) / max;
@@ -77,9 +88,29 @@ export async function analyzeImage(sourceUrl, sample = 200) {
   }
 
   const colorCount = buckets.size;
-  const avgSaturation = satSum / n;
+  const avgSaturation = satSum / Math.max(1, opaquePx);
   const transparency = transparentPx / n;
   const detail = gradCount ? gradSum / (gradCount * 255) : 0;
+
+  /* Tintas con peso: colores que ocupan al menos el 1,5% de lo opaco. Por
+     debajo de eso es borde antialiaseado, no una tinta de la marca. */
+  const MIN_SHARE = 0.015;
+  const inks = [...inkHist.entries()]
+    .filter(([, count]) => count / Math.max(1, opaquePx) >= MIN_SHARE)
+    .sort((a, b) => b[1] - a[1]);
+
+  /* Fondo = el color más extenso, pero SOLO si la imagen tiene fondo. Un logo
+     sobre transparencia no lo tiene: ahí el único color opaco es la tinta, y
+     tratarlo como fondo dejaba la lista de tintas vacía y el color por defecto
+     en negro — justo el caso de un PNG recortado, que es el más común. */
+  const bgShare = inks.length ? inks[0][1] / Math.max(1, opaquePx) : 0;
+  const hasFlatBg = transparentPx / n < 0.15 && bgShare > 0.45;
+  const inkCount = Math.max(1, inks.length - (hasFlatBg ? 1 : 0));
+
+  /* Color dominante que NO es el fondo: sirve para preseleccionar la tinta
+     cuando el logo va a una sola. Se devuelve del centro del bucket. */
+  const inkKey = inks[hasFlatBg ? 1 : 0]?.[0];
+  const dominantInk = inkKey === undefined ? '#000000' : bucketToHex(inkKey);
 
   // Clasificación heurística.
   let type;
@@ -91,16 +122,39 @@ export async function analyzeImage(sourceUrl, sample = 200) {
     type = 'illustration';
   }
 
+  /* Una sola tinta con peso → monocromo. Antes el preset «Logo» iba SIEMPRE a
+     monocromo (y destrozaba logos de varios colores) y después SIEMPRE a
+     multicolor (y posterizaba de más un logo de una tinta). Ahora lo decide la
+     imagen. */
+  const suggestedColorMode = type === 'logo' && inkCount <= 1 ? 'monochrome' : 'color';
+
   return {
     type,
     colorCount,
+    inkCount,
+    dominantInk,
     avgSaturation,
     detail,
     transparency,
     suggestedPreset: type,
+    suggestedColorMode,
+    /* Niveles de posterización sugeridos: los que la imagen realmente usa,
+       con holgura para los degradados. Posterizar a 32 un logo de 3 tintas
+       solo añade paths y peso. */
+    suggestedColors: type === 'photo'
+      ? 12
+      : Math.max(2, Math.min(24, inkCount + (hasFlatBg ? 1 : 0) + 1)),
     // Recorte: imágenes con mucho detalle (pelo, texturas) → modo calidad.
     suggestedBgModel: detail > 0.1 ? 'quality' : 'fast',
   };
+}
+
+/** Centro del bucket de 3 bits por canal, en hexadecimal. */
+function bucketToHex(key) {
+  const r = (((key >> 6) & 7) << 5) | 16;
+  const g = (((key >> 3) & 7) << 5) | 16;
+  const b = ((key & 7) << 5) | 16;
+  return '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('');
 }
 
 /** Etiqueta legible del tipo detectado. */

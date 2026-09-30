@@ -504,6 +504,43 @@ veía; se trazaba y tampoco.
 Resultado: vista previa de y=741 a **y=163**, y el scroll total de 1132px a
 **812px** — exactamente el alto de la pantalla, sin scroll.
 
+### Vectorizer: detección de tintas y bucle de ajuste (hecho)
+
+**El resultado era un callejón sin salida.** Al obtener un trazado, el botón
+«Trazar» se sustituía por «Descargar»: cambiar un preset no hacía nada y la
+única salida era «Cancelar», que borraba la imagen y obligaba a volver a
+subirla. Ahora el botón vuelve a «Volver a trazar» en cuanto se toca un
+ajuste, y «Descargar» sigue disponible como acción secundaria porque el SVG
+anterior sigue siendo válido.
+
+**Re-trazado en vivo cuando sale barato.** Medido: un logo son 52 ms a 400px y
+153 ms a 1600px, así que se puede mover un control y ver el resultado cambiar
+(debounce de 250 ms). Una foto a 32 niveles se va a 1,4 s, y ahí mover un
+slider bloquearía la interfaz en cada tick. El umbral (350 ms) lo decide **lo
+que costó el trazado anterior**, no una suposición sobre el dispositivo.
+
+**Detección de tintas, no solo de tipo.** El preset «Logo» iba antes SIEMPRE a
+monocromo —y destrozaba logos de varios colores— y después de la migración
+SIEMPRE a multicolor, que posteriza de más un logo de una tinta. Ahora
+`imageAnalysis` cuenta las tintas con peso real (>1,5% de los píxeles opacos,
+lo que descarta el antialiasing de los bordes) y decide:
+
+- una sola tinta → monocromo, **con esa tinta ya preseleccionada**;
+- varias → color, con los niveles de posterización que la imagen usa de verdad
+  en vez de un número fijo.
+
+Verificado en cuatro casos: logo de una tinta sobre blanco, logo de tres
+tintas, logo cyan sobre transparente y dos tintas sobre transparente.
+
+**Presupuesto de memoria.** Potrace traza una capa binaria por nivel, así que
+coste y memoria escalan con píxeles × niveles. A 1600² con 48 niveles el WASM
+moría con «Out of memory», y —peor— quedaba con `exit(2)`: **todo trazado
+posterior fallaba hasta recargar la app**. Ahora hay un presupuesto que
+reescala la imagen según los niveles pedidos, y un `resetPotrace()` que tira la
+instancia tras un panic para que el siguiente intento arranque limpio.
+Verificado: el caso que antes reventaba ahora resuelve reescalando a 913² en
+1,3 s, y el trazado siguiente vuelve a 1600² sin problema.
+
 ### Pendiente
 
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y

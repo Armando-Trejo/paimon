@@ -848,6 +848,13 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--c-accent
 .svg-result { width: 100%; display: flex; justify-content: center; align-items: center; }
 .svg-result svg { max-width: 100%; height: auto; }
 
+/* Aviso de resultado obsoleto: el usuario ha movido un control y lo que se ve
+   ya no corresponde a los ajustes. Discreto — es informacion, no un error. */
+.stale-hint {
+  font-size: 0.72rem; color: var(--c-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
 /* ── Encadenado: «Continuar en …» ─────────────────────────────────────────
    Va junto a la accion de guardar, nunca en su lugar: encadenar es lo
    anadido, guardar sigue siendo lo que la mayoria viene a hacer. Por eso son

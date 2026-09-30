@@ -10,6 +10,11 @@ import { isAbortError } from '../engine/abort';
 
 const STATS_KEY = 'paimon_stats_count';
 
+/* Por encima de esto, re-trazar al mover un control se nota como un tirón, así
+   que se pide a mano. Es ~2 frames de margen sobre los 153 ms que cuesta un
+   logo grande. */
+const LIVE_RETRACE_MS = 350;
+
 const PRESETS = {
   logo: {
     label: 'Logo',
@@ -62,6 +67,12 @@ export default function Vectorizer() {
   const [detail, setDetail]         = useState(0.2);
   const [despeckle, setDespeckle]   = useState(2);
   const [sheetOpen, setSheetOpen]   = useState(false);
+  /* Los ajustes han cambiado desde el trazado que se está viendo. */
+  const [stale, setStale]           = useState(false);
+  /* Lo que costó el último trazado. Decide si re-trazar solo al mover un
+     control o pedirlo a mano: con un logo son ~50 ms y puede ser en vivo, con
+     una foto a muchos niveles se va a segundo y medio y no. */
+  const [lastCostMs, setLastCostMs] = useState(0);
 
   const abortRef     = useRef(null);   // cancela el trazado en curso
 
@@ -73,6 +84,12 @@ export default function Vectorizer() {
     setDetail(p.detail);
     setDespeckle(p.despeckle);
   };
+
+  /* Cualquier ajuste invalida el resultado que se está viendo. Se envuelven
+     los setters en vez de vigilarlos con un efecto para que cargar una imagen
+     nueva o aplicar un preset detectado no marquen como obsoleto algo que
+     todavía no se ha trazado. */
+  const tweak = (setter) => (value) => { setter(value); setStale(true); };
 
   // Revoca el object URL anterior: sin esto cada imagen cargada quedaba
   // retenida en memoria durante toda la sesión.
@@ -103,7 +120,19 @@ export default function Vectorizer() {
     try {
       const analysis = await analyzeImage(url);
       applyPreset(analysis.suggestedPreset);
-      setDetected({ type: analysis.suggestedPreset });
+      /* La detección va más allá del preset: si el logo tiene una sola tinta
+         con peso, arranca en monocromo con ESA tinta; si tiene varias, ajusta
+         los niveles de posterización a los que la imagen usa de verdad, en
+         lugar de un número fijo. */
+      setColorMode(analysis.suggestedColorMode);
+      setColors(analysis.suggestedColors);
+      if (analysis.suggestedColorMode === 'monochrome') setMonoColor(analysis.dominantInk);
+      setDetected({
+        type: analysis.suggestedPreset,
+        mode: analysis.suggestedColorMode,
+        inks: analysis.inkCount,
+      });
+      setStale(false);
     } catch {
       /* si falla, se quedan los valores por defecto */
     }
@@ -117,10 +146,10 @@ export default function Vectorizer() {
     const { signal } = controller;
 
     setIsProcessing(true);
-    setSvgContent(null);
     setSvgStats(null);
     setError(null);
     setProgressText('Preparando imagen…');
+    const startedAt = performance.now();
 
     try {
       const { svg } = await vectorizeImage(previewUrl, {
@@ -138,6 +167,8 @@ export default function Vectorizer() {
       setSvgContent(svg);
       setSvgStats(getSvgStats(svg));
       setIsProcessing(false);
+      setStale(false);
+      setLastCostMs(Math.round(performance.now() - startedAt));
 
       const prev = parseInt(localStorage.getItem(STATS_KEY) || '0', 10);
       localStorage.setItem(STATS_KEY, String(prev + 1));
@@ -180,6 +211,27 @@ export default function Vectorizer() {
     setFile(null);
     setSvgContent(null); setSvgStats(null); setError(null); setDetected(null);
   };
+
+  /* Re-trazado en vivo cuando sale barato.
+     Medido: un logo son 52 ms a 400px y 153 ms a 1600px — se puede mover un
+     control y ver el resultado cambiar. Una foto a 32 niveles se va a 1,4 s y
+     2,4 MB de SVG, y ahí mover un slider bloquearía la interfaz en cada tick.
+     El umbral lo decide lo que costó el trazado anterior, no una suposición
+     sobre el dispositivo. */
+  const liveRetrace = svgContent && lastCostMs > 0 && lastCostMs <= LIVE_RETRACE_MS;
+
+  /* `handleVectorize` se redefine en cada render (cierra sobre todos los
+     ajustes); se lee por ref para que el efecto de abajo no se reprograme en
+     cada pulsación. El ref se declara ANTES de usarse: al revés, el análisis
+     de hooks no puede reconocerlo como ref. */
+  const retraceRef = useRef(null);
+  useEffect(() => { retraceRef.current = handleVectorize; });
+
+  useEffect(() => {
+    if (!stale || !liveRetrace || isProcessing) return;
+    const t = setTimeout(() => { retraceRef.current?.(); }, 250);
+    return () => clearTimeout(t);
+  }, [stale, liveRetrace, isProcessing]);
 
   /* Si otra herramienta mandó aquí su resultado, se carga solo. */
   useHandoff(handleFile);
@@ -256,7 +308,7 @@ export default function Vectorizer() {
                   role="radio"
                   aria-checked={detected?.type === key}
                   className={`chip${detected?.type === key ? ' active' : ''}`}
-                  onClick={() => { applyPreset(key); setDetected({ type: key }); }}
+                  onClick={() => { applyPreset(key); setDetected({ type: key }); setStale(true); }}
                 >
                   <p.Icon size={13} /> {p.label}
                 </button>
@@ -275,7 +327,19 @@ export default function Vectorizer() {
           {detected && (
             <p className="auto-detect-hint">
               <Sparkles size={13} />
-              <span>Detectado: <strong>{typeLabel(detected.type)}</strong> — preset aplicado</span>
+              <span>
+                Detectado: <strong>{typeLabel(detected.type)}</strong>
+                {detected.mode === 'monochrome'
+                  ? ' de una tinta'
+                  : detected.inks ? ` · ${detected.inks} colores` : ''}
+              </span>
+            </p>
+          )}
+          {stale && !isProcessing && (
+            <p className="stale-hint" aria-live="polite">
+              {liveRetrace
+                ? 'Actualizando el trazado…'
+                : 'Ajustes cambiados — vuelve a trazar para verlos.'}
             </p>
           )}
         </div>
@@ -285,7 +349,7 @@ export default function Vectorizer() {
       <Sheet open={sheetOpen} title="Ajustes de trazado" onClose={() => setSheetOpen(false)}>
         <div className="control-group">
           <label>Modo de color</label>
-          <select value={colorMode} onChange={(e) => setColorMode(e.target.value)} className="brutalist-input">
+          <select value={colorMode} onChange={(e) => tweak(setColorMode)(e.target.value)} className="brutalist-input">
             <option value="color">Multicolor</option>
             <option value="monochrome">A una tinta (logos)</option>
           </select>
@@ -295,47 +359,56 @@ export default function Vectorizer() {
           <div className="control-group">
             <label>Color de tinta</label>
             <input type="color" value={monoColor}
-              onChange={(e) => setMonoColor(e.target.value)} className="color-picker" />
+              onChange={(e) => tweak(setMonoColor)(e.target.value)} className="color-picker" />
           </div>
         ) : (
           <div className="control-group">
             <label>Niveles de color <span>{colors}</span></label>
             <input type="range" min="2" max="64" step="1" value={colors}
-              onChange={(e) => setColors(Number(e.target.value))} className="brutalist-slider" />
+              onChange={(e) => tweak(setColors)(Number(e.target.value))} className="brutalist-slider" />
           </div>
         )}
 
         <div className="control-group">
           <label>Redondeo de esquinas <span>{smoothing.toFixed(2)}</span></label>
           <input type="range" min="0" max="1.334" step="0.02" value={smoothing}
-            onChange={(e) => setSmoothing(Number(e.target.value))} className="brutalist-slider" />
+            onChange={(e) => tweak(setSmoothing)(Number(e.target.value))} className="brutalist-slider" />
         </div>
 
         <div className="control-group">
           <label>Fidelidad al contorno <span>{detail.toFixed(2)}</span></label>
           <input type="range" min="0.05" max="2" step="0.05" value={detail}
-            onChange={(e) => setDetail(Number(e.target.value))} className="brutalist-slider" />
+            onChange={(e) => tweak(setDetail)(Number(e.target.value))} className="brutalist-slider" />
         </div>
 
         <div className="control-group">
           <label>Eliminar motas <span>{despeckle}</span></label>
           <input type="range" min="0" max="64" step="1" value={despeckle}
-            onChange={(e) => setDespeckle(Number(e.target.value))} className="brutalist-slider" />
+            onChange={(e) => tweak(setDespeckle)(Number(e.target.value))} className="brutalist-slider" />
         </div>
       </Sheet>
 
       {/* Acción principal en la zona del pulgar, no al final del scroll */}
       {file && (
         <div className="action-dock">
-          {svgContent && !isProcessing ? (
+          {isProcessing ? (
+            <button className="btn-primary" disabled>
+              <Loader2 className="spinner" size={17} /> Vectorizando…
+            </button>
+          ) : !svgContent || stale ? (
+            <button className="btn-primary" onClick={handleVectorize}>
+              <Layers size={17} /> {svgContent ? 'Volver a trazar' : 'Trazar a SVG'}
+            </button>
+          ) : (
             <button className="btn-primary" onClick={handleDownload}>
               <Download size={17} /> Descargar SVG
             </button>
-          ) : (
-            <button className="btn-primary" onClick={handleVectorize} disabled={isProcessing}>
-              {isProcessing
-                ? <><Loader2 className="spinner" size={17} /> Vectorizando…</>
-                : <><Layers size={17} /> Trazar a SVG</>}
+          )}
+          {/* Con un resultado obsoleto, descargar sigue disponible como acción
+              secundaria: el SVG anterior sigue siendo válido. */}
+          {svgContent && stale && !isProcessing && (
+            <button className="btn-secondary" onClick={handleDownload} title="Descargar el trazado anterior">
+              <Download size={16} />
             </button>
           )}
           <button className="btn-secondary" onClick={isProcessing ? cancelProcessing : resetState}>
