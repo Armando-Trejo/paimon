@@ -3,7 +3,7 @@ import { ChevronRight, PlaneTakeoff } from 'lucide-react';
 import { getRecentFiles, deleteRecentFile } from '../utils/recentFiles';
 import RecentFileCard from './RecentFileCard';
 import ToolCard from './ToolCard';
-import { TOOL_CARDS } from '../toolCatalog';
+import { TOOLS } from '../toolCatalog';
 
 const STATS_KEY = 'paimon_stats_count';
 
@@ -45,7 +45,7 @@ export default function Dashboard({ onSelectTool, onPreloadTool, onViewRecent })
       <section>
         <div className="section-label">Herramientas</div>
         <div className="tools-grid">
-          {TOOL_CARDS.map((tool, i) => (
+          {TOOLS.map((tool, i) => (
             <ToolCard
               key={tool.id}
               tool={tool}

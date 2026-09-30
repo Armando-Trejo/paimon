@@ -349,13 +349,64 @@ Decisiones de fondo:
   1.5.0 con la APK publicada como 1.6; ahora se inyecta desde `package.json` en
   tiempo de build.
 
+### Fase 4 — Encadenado entre herramientas (hecho)
+
+- **`src/workspace/`**: navegación y «trabajo en curso» en un solo sitio
+  (`WorkspaceProvider`, `context.js`, `useHandoff`). El resultado de una
+  herramienta alimenta a la siguiente sin volver a subir el archivo:
+  escalar → «Continuar en Converter» y la imagen ya está puesta.
+- **Sin React Router, a propósito.** Un router resuelve enlaces profundos e
+  historial del navegador; esta app corre en un WebView de Capacitor donde no
+  hay URLs que compartir y el botón atrás de Android ya se atiende a mano. Lo
+  que faltaba para encadenar era estado compartido, no rutas. La navegación sí
+  quedó centralizada, que era el requisito de fondo: si algún día hacen falta
+  enlaces profundos, se añade entonces sin rehacer nada.
+- **`toolCatalog.js` es ahora el único registro**: antes la misma herramienta
+  estaba declarada en tres sitios paralelos (`TOOL_CARDS`, y `TOOLS` y
+  `PRELOADERS` en App.jsx), así que añadir una eran cuatro ediciones y
+  olvidarse de una fallaba en silencio. Registrar una entrada da tarjeta,
+  precarga, título y encadenado.
+- `ChainNext` aparece junto a guardar, nunca en su lugar, y el conversor cierra
+  la cadena (`terminal: true`): exportar y volver a recortar no es un flujo
+  real.
+
+### Bugs encontrados al probarlo (estaban en la v1.6 publicada)
+
+- **El Format Converter estaba roto del todo.** `import { Image } from
+  'lucide-react'` tapaba el constructor global del navegador, así que los tres
+  `new Image()` del archivo lanzaban «Image is not a constructor». Y como
+  `getImageInfo` no tenía `onerror`, la promesa no se resolvía nunca: la
+  herramienta se quedaba con el archivo puesto, sin vista previa y sin mensaje.
+  Silencioso. Arreglado con alias (`Image as PngIcon`) y manejo de error.
+  Mismo alias preventivo en `UploadArea` (`History` tapa `window.history`).
+- **Swin2SR no funciona** con el onnxruntime-web 1.26 que trae Transformers.js
+  4.2. Los tres repos fallan igual, en WASM y WebGPU, con cualquier dtype:
+  `Shape mismatch attempting to re-use buffer {1,3,120,160} != {1,3,240,320}`
+  — el planificador de memoria de ORT reserva para la salida un buffer del
+  tamaño de la entrada. Probados sin éxito `enable_mem_pattern: false` y
+  `graphOptimizationLevel: 'disabled'`. Es un fallo del export, no de la
+  integración.
+  **Consecuencia: se revierte la retirada de TensorFlow.js.** Cambiar el
+  Upscaler a Swin2SR por defecto habría dejado la herramienta inservible; se
+  vuelve a ESRGAN, que sí funciona (verificado: 128×96 → 256×192), y se pagan
+  otra vez los 1,09 MB de bundle. Un upscaler roto no vale nada por ligero que
+  sea. Reintentar al subir de versión Transformers.js.
+- Doble consumo de la imagen encadenada: `setPending(null)` es asíncrono, así
+  que las dos pasadas de efectos de StrictMode cargaban la imagen dos veces y
+  la segunda revocaba el object URL de la primera. Resuelto con un id por
+  entrega.
+- El patrón de título grande no reenganchaba al llegar una herramienta por
+  `Suspense`: el observador no encontraba el titular en el primer frame y el
+  nombre de la pantalla anterior se quedaba en la barra. Ahora reintenta.
+
 ### Pendiente
 
 - **VTracer WASM** en el Vectorizer (sigue en `imagetracerjs`).
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y
   tamaño razonable; Swin2SR cubre el caso por ahora.
-- **Fase 4 completa**: router, encadenado entre herramientas más allá de
-  reabrir un reciente, y procesado por lotes.
+- **Procesado por lotes**: aplicar la misma operación a varias imágenes.
+- **Swin2SR / Real-ESRGAN**: bloqueados por exports ONNX rotos; reintentar al
+  subir Transformers.js y quitar TensorFlow.js entonces.
 - **Gestos en el editor** (pinch-zoom, paneo) y haptics.
 - Probar BEN2 y SlimSAM **en un teléfono real**: verificados por API y build,
   no en dispositivo.

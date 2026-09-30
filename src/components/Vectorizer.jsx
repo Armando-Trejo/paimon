@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { Download, Loader2, AlertTriangle, Layers, Sparkles, Square, Palette, Camera } from 'lucide-react';
 import UploadArea from './UploadArea';
+import { useHandoff } from '../workspace/useHandoff';
 import { downloadAndSaveFile } from '../utils/downloadHelper';
 import { vectorizeImage, getSvgStats } from '../engine/vectorize';
 import { analyzeImage, typeLabel } from '../engine/imageAnalysis';
@@ -179,6 +180,9 @@ export default function Vectorizer() {
     setFile(null);
     setSvgContent(null); setSvgStats(null); setError(null); setDetected(null);
   };
+
+  /* Si otra herramienta mandó aquí su resultado, se carga solo. */
+  useHandoff(handleFile);
 
   return (
     <div className="tool-workspace">

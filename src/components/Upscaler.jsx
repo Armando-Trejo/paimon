@@ -5,6 +5,8 @@ import { upscaleImage, UPSCALE_MODELS, getUpscaleBadgeLabels } from '../engine/u
 import { isAbortError } from '../engine/abort';
 import UploadArea from './UploadArea';
 import ChipGroup from './ChipGroup';
+import ChainNext from './ChainNext';
+import { useHandoff } from '../workspace/useHandoff';
 
 const STATS_KEY = 'paimon_stats_count';
 
@@ -19,7 +21,7 @@ export default function AIUpscaler() {
   const [file, setFile]               = useState(null);
   const [previewUrl, setPreviewUrl]   = useState(null);
   const [resultUrl, setResultUrl]     = useState(null);
-  const [selectedModel, setSelectedModel] = useState('swin2sr');
+  const [selectedModel, setSelectedModel] = useState('default');
   const [badgeLabels, setBadgeLabels] = useState({});
   const [showComparison, setShowComparison] = useState(false);
 
@@ -177,13 +179,15 @@ export default function AIUpscaler() {
     return () => ro.disconnect();
   }, [showComparison]);
 
+  useHandoff(handleFile);
+
   const currentModelInfo = MODELS.find(m => m.id === selectedModel);
 
   return (
     <div className="tool-workspace">
       <div className="tool-workspace-header">
         <h2>AI Upscaler</h2>
-        <p>Aumenta la resolución con Swin2SR. 100% local y privado.</p>
+        <p>Aumenta la resolución con ESRGAN. 100% local y privado.</p>
       </div>
 
       {!file && <UploadArea onFile={handleFile} />}
@@ -277,6 +281,21 @@ export default function AIUpscaler() {
             )}
           </div>
         </div>
+      )}
+
+      {/* Con el resultado en pantalla, encadenar es la alternativa natural a
+          descargar: la imagen escalada suele ir después al recorte o al
+          conversor, y antes eso obligaba a bajarla y volver a subirla. */}
+      {resultUrl && !isProcessing && (
+        <ChainNext
+          from="upscaler"
+          stepLabel={`Escalado ${currentModelInfo?.scale || 2}×`}
+          getResult={() => ({
+            dataUrl: resultUrl,
+            name: 'paimon-upscaled.png',
+            type: 'image/png',
+          })}
+        />
       )}
 
       {/* Acción principal en la zona del pulgar, no al final del scroll */}

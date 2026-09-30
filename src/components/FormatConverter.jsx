@@ -1,13 +1,20 @@
 import { useState, useEffect, useCallback } from 'react';
-import { FileImage, AlertTriangle, ImageIcon, ArrowRight, Image, Camera, Globe, FileText } from 'lucide-react';
+// `Image` NO se importa sin alias: tapaba el constructor global del
+// navegador, asi que los tres `new Image()` de este archivo lanzaban
+// «Image is not a constructor». Como `getImageInfo` tampoco tenia
+// `onerror`, la promesa no se resolvia nunca: la herramienta se quedaba
+// con el archivo puesto, sin vista previa y sin error. El conversor
+// estaba roto del todo y en silencio.
+import { FileImage, AlertTriangle, ImageIcon, ArrowRight, Image as PngIcon, Camera, Globe, FileText } from 'lucide-react';
 import { downloadAndSaveFile } from '../utils/downloadHelper';
 import { jsPDF } from 'jspdf';
 import UploadArea from './UploadArea';
+import { useHandoff } from '../workspace/useHandoff';
 
 // Iconos Lucide en vez de emoji: los emoji se renderizan distinto en cada
 // versión de Android y rompían la consistencia con el resto de la interfaz.
 const FORMATS = [
-  { value: 'image/png',       label: 'PNG',  desc: 'Transparencia',       Icon: Image,    supportsQuality: false },
+  { value: 'image/png',       label: 'PNG',  desc: 'Transparencia',       Icon: PngIcon, supportsQuality: false },
   { value: 'image/jpeg',      label: 'JPEG', desc: 'Fotos comprimidas',   Icon: Camera,   supportsQuality: true  },
   { value: 'image/webp',      label: 'WEBP', desc: 'Optimizado para web', Icon: Globe,    supportsQuality: true  },
   { value: 'application/pdf', label: 'PDF',  desc: 'Documento imprimible',Icon: FileText, supportsQuality: false },
@@ -20,10 +27,17 @@ function humanizeBytes(bytes) {
 }
 
 function getImageInfo(file) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const img = new Image();
     const url = URL.createObjectURL(file);
     img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight, url });
+    // Sin `onerror` la promesa no se resolvia NUNCA si la imagen no cargaba:
+    // la herramienta se quedaba con el archivo puesto, sin vista previa y sin
+    // mensaje de error, esperando para siempre.
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('La imagen no se pudo leer.'));
+    };
     img.src = url;
   });
 }
@@ -57,9 +71,14 @@ export default function FormatConverter() {
     setFile(selectedFile);
     setError(null);
     setEstimatedSize(null);
-    const info = await getImageInfo(selectedFile);
-    setPreviewUrl(info.url);
-    setImageInfo({ width: info.width, height: info.height });
+    try {
+      const info = await getImageInfo(selectedFile);
+      setPreviewUrl(info.url);
+      setImageInfo({ width: info.width, height: info.height });
+    } catch (e) {
+      setFile(null);
+      setError(e.message || 'La imagen no se pudo leer.');
+    }
   };
 
   // ── Estimación del tamaño de salida ────────────────────────────────────────
@@ -137,10 +156,13 @@ export default function FormatConverter() {
 
   const currentFmt = FORMATS.find(f => f.value === format);
 
+  /* Si otra herramienta mandó aquí su resultado, se carga solo. */
+  useHandoff(handleFile);
+
   return (
     <div className="tool-workspace">
       <div className="tool-workspace-header">
-        <h2>Format Converter</h2>
+        <h2>Converter</h2>
         <p>Convierte a PNG, JPEG, WEBP o PDF, con estimación de peso.</p>
       </div>
 

@@ -8,6 +8,8 @@ import OfflineModels from './OfflineModels';
 import UploadArea from './UploadArea';
 import ChipGroup from './ChipGroup';
 import Sheet from './Sheet';
+import ChainNext from './ChainNext';
+import { useHandoff } from '../workspace/useHandoff';
 
 const STATS_KEY = 'paimon_stats_count';
 
@@ -572,6 +574,9 @@ export default function MagicEraser() {
     downloadAndSaveFile(dataUrl, name, 'image/png');
   };
 
+  /* Si otra herramienta mandó aquí su resultado, se carga solo. */
+  useHandoff(handleFile);
+
   const progressPhase = progressPhaseText || getProgressPhase(progressPercent);
   const selectedModel = BG_MODELS[modelId];
 
@@ -777,6 +782,22 @@ export default function MagicEraser() {
             </p>
           )}
         </div>
+      )}
+
+      {/* El recorte casi nunca es el final: lo habitual es escalarlo o
+          exportarlo a otro formato. Antes eso era descargar el PNG, salir a la
+          galería y volver a subirlo en la otra herramienta. */}
+      {isEditing && (
+        <ChainNext
+          from="eraser"
+          stepLabel="Fondo eliminado"
+          getResult={() => {
+            const dataUrl = renderComposited();
+            return dataUrl
+              ? { dataUrl, name: 'paimon-cutout.png', type: 'image/png' }
+              : null;
+          }}
+        />
       )}
 
       {/* ── Acción principal en la zona del pulgar ── */}

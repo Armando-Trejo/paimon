@@ -1,161 +1,130 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // src/engine/upscale.js
-// Motor de super-resolución (upscaling) sobre Transformers.js + ONNX Runtime.
+// Motor de super-resolución (upscaling), sobre UpscalerJS / TensorFlow.js.
 //
-// Antes convivían dos backends: ESRGAN (UpscalerJS sobre TensorFlow.js) como
-// modelo por defecto y Swin2SR (Transformers.js) como opción de calidad. Se ha
-// retirado ESRGAN:
+// ── Por qué NO hay Swin2SR aquí ──────────────────────────────────────────────
 //
-//  - UpscalerJS arrastra TensorFlow.js entero — 1,09 MB de JS solo para el
-//    modelo que estaba puesto POR DEFECTO, así que casi todo el mundo lo pagaba.
-//  - Swin2SR pesa 3,9 MB de pesos, da mejor calidad y ya usaba la misma
-//    infraestructura ONNX que el Magic Eraser (un runtime, no dos).
+// Swin2SR era la apuesta obvia: 3,9 MB de pesos contra el megabyte largo de
+// TensorFlow.js, Apache-2.0, y ya usaba el mismo ONNX Runtime que el Magic
+// Eraser. Se retiró tras comprobar en el navegador que NO FUNCIONA con el
+// onnxruntime-web 1.26 que trae Transformers.js 4.2. Los tres repos fallan
+// igual, en WASM y en WebGPU, con cualquier dtype:
 //
-// El tiling adaptativo se fue con ESRGAN porque era una opción de UpscalerJS.
-// El control de memoria en móvil lo hace ahora el pre-escalado por `maxSide`,
-// que es lo que de verdad evitaba los OOM.
+//   failed to call OrtRun() ... Shape mismatch attempting to re-use buffer.
+//   {1,3,120,160} != {1,3,240,320}
+//
+// El planificador de memoria de ORT reserva para la salida un buffer del
+// tamaño de la ENTRADA, y la salida de un modelo 2x es el doble. Probados sin
+// éxito: Xenova/swin2SR-lightweight-x2-64, Xenova/swin2SR-classical-sr-x2-64 y
+// onnx-community/swin2SR-realworld-sr-x4-64-bsrgan-psnr-ONNX; dtypes fp32,
+// fp16, q4f16, quantized y uint8; y las opciones de sesión enable_mem_pattern:
+// false y graphOptimizationLevel: 'disabled'.
+//
+// Es un fallo del export, no de la integración: hasta que se republiquen los
+// ONNX no hay Swin2SR utilizable. Conviene reintentarlo al subir de versión
+// Transformers.js. Mientras tanto ESRGAN cuesta ~1,09 MB de bundle, pero
+// funciona, y un upscaler roto no vale nada por ligero que sea.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { detectBackend, pickDtype } from './device';
+import { detectBackend } from './device';
 import { requestPersistentStorage } from './modelCache';
-import { getTransformers, downloadProgress } from './transformers';
 import { throwIfAborted } from './abort';
-import { compressImageIfNeeded } from '../utils/downloadHelper';
 
-// Tamaños y variantes verificados contra la API de Hugging Face.
-// Se muestran al usuario antes de descargar: nunca estimarlos.
 export const UPSCALE_MODELS = [
   {
-    id: 'swin2sr',
+    id: 'default',
     label: 'Rápido (2×)',
-    desc: 'Swin2SR ligero — ideal para móvil y retoques rápidos',
+    desc: 'ESRGAN ligero — incluido en la app, sin descarga',
     badge: 'badge-fast',
+    badgeLabel: 'Incluido · sin descarga',
     scale: 2,
-    hfModel: 'Xenova/swin2SR-lightweight-x2-64',
-    license: 'Apache-2.0',
-    dtypes: ['q4f16', 'quantized', 'uint8', 'q4', 'bnb4', 'fp16', 'fp32'],
-    sizeMB: { q4f16: 3.9, uint8: 5.3, bnb4: 5.3, q4: 5.4, quantized: 6.8, fp16: 7.2, fp32: 7.7 },
-    // Por encima de este lado mayor se pre-escala: Swin2SR es cuadrático en
-    // memoria respecto al lado de la imagen.
-    maxSide: 640,
-  },
-  {
-    id: 'swin2sr-4x',
-    label: 'Máximo detalle (4×)',
-    desc: 'Swin2SR real-world — el mejor para fotos complejas',
-    badge: 'badge-ai',
-    scale: 4,
-    hfModel: 'onnx-community/swin2SR-realworld-sr-x4-64-bsrgan-psnr-ONNX',
-    license: 'Apache-2.0',
-    dtypes: ['q4f16', 'quantized', 'int8', 'uint8', 'bnb4', 'q4', 'fp16', 'fp32'],
-    sizeMB: { q4f16: 14.5, quantized: 18.1, int8: 18.1, uint8: 18.1, bnb4: 20.8, q4: 21.7, fp16: 27, fp32: 51.3 },
-    maxSide: 512,
+    license: 'MIT',
   },
 ];
 
-const _pipelines = new Map(); // hfModel::device::dtype -> pipeline
+const _upscalers = new Map(); // modelId -> Upscaler
 
-/** Peso de descarga real (MB) del modelo en este dispositivo. */
-export async function getUpscaleSizeMB(modelId) {
-  const model = UPSCALE_MODELS.find((m) => m.id === modelId) || UPSCALE_MODELS[0];
-  const backend = await detectBackend();
-  const dtype = pickDtype(backend, model);
-  return model.sizeMB[dtype] ?? model.sizeMB[model.dtypes[0]];
-}
-
-/** Etiquetas de badge con el peso real + licencia. */
+/** Etiquetas de badge. ESRGAN va empaquetado: no hay peso que descargar. */
 export async function getUpscaleBadgeLabels() {
-  const entries = await Promise.all(
-    UPSCALE_MODELS.map(async (m) => [m.id, `${await getUpscaleSizeMB(m.id)} MB · ${m.license}`])
-  );
-  return Object.fromEntries(entries);
+  return Object.fromEntries(UPSCALE_MODELS.map((m) => [m.id, m.badgeLabel]));
 }
 
-async function getPipeline(model, onDownload) {
-  const backend = await detectBackend();
-  const dtype = pickDtype(backend, model);
-  const key = `${model.hfModel}::${backend.device}::${dtype}`;
-  if (_pipelines.has(key)) return _pipelines.get(key);
+/**
+ * Tamaño de tile (patch) según capacidades. Tiles pequeños = menos memoria por
+ * paso, que es lo que evita quedarse sin RAM en un móvil; tiles grandes = más
+ * rápido donde hay margen.
+ */
+function pickPatchSize(backend) {
+  if (backend.webgpu) return 64;
+  if (backend.isMobile || backend.deviceMemoryGB <= 2) return 24;
+  if (backend.deviceMemoryGB <= 4) return 32;
+  return 48;
+}
 
-  const { pipeline } = await getTransformers();
-  const opts = {
-    device: backend.device,
-    dtype,
-    progress_callback: downloadProgress(onDownload),
-  };
+/**
+ * UpscalerJS arrastra TensorFlow.js entero. Con un import estático entraba en
+ * el chunk inicial, así que abrir la app para convertir un PNG descargaba TFJS.
+ * Se carga solo al escalar de verdad.
+ */
+async function getUpscaler(modelId) {
+  if (_upscalers.has(modelId)) return _upscalers.get(modelId);
+  const [{ default: Upscaler }, { default: defaultModel }] = await Promise.all([
+    import('upscaler'),
+    import('@upscalerjs/default-model'),
+  ]);
+  const instance = new Upscaler({ model: defaultModel });
+  _upscalers.set(modelId, instance);
+  return instance;
+}
 
-  let pipe;
-  try {
-    pipe = await pipeline('image-to-image', model.hfModel, opts);
-  } catch (err) {
-    // Fallback a WASM si WebGPU falla para este modelo/op.
-    console.warn(`[upscale] ${backend.device}/${dtype} falló, usando wasm:`, err?.message);
-    pipe = await pipeline('image-to-image', model.hfModel, { ...opts, device: 'wasm' });
-  }
-  _pipelines.set(key, pipe);
-  return pipe;
+async function loadImage(url) {
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
+  return img;
 }
 
 /**
  * Escala una imagen con IA.
  * @param {string} sourceUrl
  * @param {object} opts
- * @param {'swin2sr'|'swin2sr-4x'} opts.modelId
+ * @param {string} [opts.modelId]
  * @param {(pct:number, phase:string)=>void} [opts.onProgress]
- * @param {AbortSignal} [opts.signal]  Cancela entre fases.
+ * @param {AbortSignal} [opts.signal]
  * @returns {Promise<{url:string, width:number, height:number}>}
  */
-export async function upscaleImage(sourceUrl, { modelId = 'swin2sr', onProgress, signal } = {}) {
-  const model = UPSCALE_MODELS.find((m) => m.id === modelId) || UPSCALE_MODELS[0];
+export async function upscaleImage(sourceUrl, { modelId = 'default', onProgress, signal } = {}) {
   const backend = await detectBackend();
   const report = (pct, phase) => onProgress?.(pct, phase);
 
   requestPersistentStorage().catch(() => {});
 
-  // Pre-escalado antes de nada: en móvil es lo que evita quedarse sin memoria.
-  report(4, 'Preparando imagen…');
+  report(4, 'Cargando modelo IA…');
   throwIfAborted(signal);
-  const processUrl = await compressImageIfNeeded(sourceUrl, model.maxSide, 0.9);
+  const upscaler = await getUpscaler(modelId);
+  const img = await loadImage(sourceUrl);
+  const patchSize = pickPatchSize(backend);
 
-  report(8, backend.webgpu ? 'Cargando modelo (WebGPU)…' : 'Cargando modelo…');
+  report(6, 'Reconstruyendo píxeles…');
   throwIfAborted(signal);
-  const pipe = await getPipeline(model, (dl) => {
-    report(8 + Math.round(dl * 0.5), `Descargando modelo: ${dl}%`);
+  const upscaled = await upscaler.upscale(img, {
+    output: 'base64',
+    patchSize,
+    padding: 2,
+    // UpscalerJS comprueba el AbortSignal entre tiles: la cancelación es de
+    // grano fino, no solo entre fases.
+    signal,
+    progress: (pct) => report(Math.max(6, Math.round(pct * 100)), 'Aumentando resolución…'),
   });
 
-  report(62, 'Aumentando resolución…');
-  throwIfAborted(signal);
-  const out = await pipe(processUrl);
-  const result = Array.isArray(out) ? out[0] : out;
-  throwIfAborted(signal);
-
-  const canvas = document.createElement('canvas');
-  canvas.width = result.width;
-  canvas.height = result.height;
-  const ctx = canvas.getContext('2d');
-  if (result.toCanvas) {
-    ctx.drawImage(await result.toCanvas(), 0, 0);
-  } else if (result.data && result.width && result.height) {
-    const data = result.data instanceof Uint8ClampedArray
-      ? result.data
-      : new Uint8ClampedArray(result.data);
-    ctx.putImageData(new ImageData(data, result.width, result.height), 0, 0);
-  }
-
+  const resImg = await loadImage(upscaled);
   report(100, 'Listo');
-  return { url: canvas.toDataURL('image/png'), width: result.width, height: result.height };
+  return { url: upscaled, width: resImg.naturalWidth, height: resImg.naturalHeight };
 }
 
-/** Precarga un modelo para dejarlo listo sin conexión. */
-export async function warmupUpscaler(modelId = 'swin2sr', onProgress) {
-  const model = UPSCALE_MODELS.find((m) => m.id === modelId) || UPSCALE_MODELS[0];
-  await getPipeline(model, (dl) => onProgress?.(dl));
-  return true;
-}
-
-/** Libera las sesiones ONNX cargadas (obligatorio en Transformers.js). */
+/** Libera las instancias cargadas. */
 export async function disposeUpscalers() {
-  const pipes = [..._pipelines.values()];
-  _pipelines.clear();
-  await Promise.all(pipes.map((p) => p.dispose?.().catch?.(() => {})));
+  const list = [..._upscalers.values()];
+  _upscalers.clear();
+  await Promise.all(list.map((u) => u.dispose?.().catch?.(() => {})));
 }

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Upload, History } from 'lucide-react';
+// `History` con alias por la misma razon que `Image` en FormatConverter:
+// sin el, tapa `window.history` dentro de este modulo.
+import { Upload, History as HistoryIcon } from 'lucide-react';
 import { getRecentFiles, getRecentFileBlob } from '../utils/recentFiles';
 
 /**
@@ -81,7 +83,7 @@ export default function UploadArea({
       {recent.length > 0 && (
         <section className="upload-recent">
           <div className="section-label">
-            <span><History size={12} /> Seguir con un trabajo reciente</span>
+            <span><HistoryIcon size={12} /> Seguir con un trabajo reciente</span>
           </div>
           <div className="upload-recent-strip">
             {recent.map((f) => (

@@ -1,4 +1,4 @@
-import { useState, useEffect, lazy, Suspense, useCallback } from 'react';
+import { useState, useEffect, Suspense, useCallback } from 'react';
 import { Sun, Moon, ChevronLeft, Loader2 } from 'lucide-react';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
@@ -6,36 +6,19 @@ import './index.css';
 
 import Dashboard from './components/Dashboard';
 import ToolCard from './components/ToolCard';
-import { TOOL_CARDS } from './toolCatalog';
+import { TOOLS, getTool } from './toolCatalog';
 import RecentFiles from './components/RecentFiles';
 import Settings from './components/Settings';
 import BottomNav from './components/BottomNav';
 import Sheet from './components/Sheet';
 import AnimatedLogo from './components/AnimatedLogo';
 import ErrorBoundary from './components/ErrorBoundary';
+import { useWorkspace } from './workspace/context';
 
-/* ─── HERRAMIENTAS (carga diferida) ───────────────────────────────────────────
-   Con imports estáticos, abrir la app arrastraba TensorFlow.js, jsPDF e
-   imagetracerjs aunque el usuario solo quisiera convertir un PNG. Cada
-   herramienta es ahora su propio chunk y se descarga al abrirla.            */
-const MagicEraser     = lazy(() => import('./components/MagicEraser'));
-const Vectorizer      = lazy(() => import('./components/Vectorizer'));
-const Upscaler        = lazy(() => import('./components/Upscaler'));
-const FormatConverter = lazy(() => import('./components/FormatConverter'));
-
-const TOOLS = {
-  eraser:     { label: 'Magic Eraser', Component: MagicEraser },
-  vectorizer: { label: 'Vectorizer',   Component: Vectorizer },
-  upscaler:   { label: 'AI Upscaler',  Component: Upscaler },
-  converter:  { label: 'Converter',    Component: FormatConverter },
-};
-
-const PRELOADERS = {
-  eraser:     () => import('./components/MagicEraser'),
-  vectorizer: () => import('./components/Vectorizer'),
-  upscaler:   () => import('./components/Upscaler'),
-  converter:  () => import('./components/FormatConverter'),
-};
+/* Las herramientas se cargan bajo demanda (cada una es su propio chunk: con
+   imports estáticos, abrir la app para convertir un PNG descargaba también
+   jsPDF e imagetracerjs). El componente diferido y su precarga viven en
+   `toolCatalog.js`, que es el único sitio donde se registra una herramienta. */
 
 const VIEW_TITLES = { recent: 'Recientes', settings: 'Ajustes' };
 
@@ -63,10 +46,21 @@ function useTitleScrolledOut(pageKey) {
 
   useEffect(() => {
     let cleanup = null;
-    // El titular se monta con el contenido nuevo; esperamos un frame.
-    const raf = requestAnimationFrame(() => {
+    let raf = 0;
+    let tries = 0;
+
+    /* El titular no está en el DOM al cambiar de pantalla: las herramientas
+       llegan por `Suspense` y pueden tardar varios frames en montar. Con un
+       solo rAF el observador no se enganchaba a nada y el nombre de la
+       pantalla ANTERIOR se quedaba en la barra (se veía «Converter» arriba
+       con el titular «Converter» a la vista, justo lo que esto evita).
+       Se reintenta durante ~20 frames y luego se abandona. */
+    const attach = () => {
       const heading = document.querySelector('.main-content h2');
-      if (!heading) return;
+      if (!heading) {
+        if (++tries < 20) raf = requestAnimationFrame(attach);
+        return;
+      }
       const io = new IntersectionObserver(
         ([entry]) => setScrolledOut(!entry.isIntersecting),
         // El titular se considera fuera cuando pasa por detrás del header.
@@ -74,7 +68,9 @@ function useTitleScrolledOut(pageKey) {
       );
       io.observe(heading);
       cleanup = () => io.disconnect();
-    });
+    };
+
+    raf = requestAnimationFrame(attach);
     return () => { cancelAnimationFrame(raf); cleanup?.(); };
   }, [pageKey]);
 
@@ -111,9 +107,13 @@ function SplashScreen({ onFinish }) {
 export default function App() {
   const [showSplash, setShowSplash] = useState(true);
   const [theme, setTheme]           = useState(() => localStorage.getItem('paimon_theme') || 'dark');
-  const [view, setView]             = useState('home');       // home | recent | settings
-  const [activeTool, setActiveTool] = useState(null);
   const [toolsOpen, setToolsOpen]   = useState(false);        // hoja del FAB
+
+  /* Navegación y trabajo en curso viven en el workspace: abrir una herramienta
+     desde el dashboard empieza de cero, pero saltar con «Continuar en» conserva
+     la imagen y el rastro de pasos. Separarlo del estado local de App es lo que
+     permite que una herramienta entregue su resultado a otra. */
+  const { view, activeTool, openTool, navigate, goBack } = useWorkspace();
 
   /* Persist theme + sync StatusBar */
   useEffect(() => {
@@ -135,36 +135,26 @@ export default function App() {
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     const listener = CapacitorApp.addListener('backButton', () => {
-      if (toolsOpen)         setToolsOpen(false);
-      else if (activeTool)   setActiveTool(null);
-      else if (view !== 'home') setView('home');
-      else CapacitorApp.exitApp();
+      if (toolsOpen)                       setToolsOpen(false);
+      else if (activeTool || view !== 'home') goBack();
+      else                                 CapacitorApp.exitApp();
     });
     return () => { listener.then(l => l.remove()); };
-  }, [activeTool, view, toolsOpen]);
+  }, [activeTool, view, toolsOpen, goBack]);
 
   const toggleTheme = () => setTheme(p => (p === 'dark' ? 'light' : 'dark'));
 
-  const preloadTool = useCallback((id) => { PRELOADERS[id]?.().catch(() => {}); }, []);
+  const preloadTool = useCallback((id) => { getTool(id)?.load().catch(() => {}); }, []);
 
-  const openTool = useCallback((id) => {
+  const startFresh = useCallback((id) => {
     setToolsOpen(false);
-    setActiveTool(id);
-  }, []);
+    openTool(id);
+  }, [openTool]);
 
-  const navigate = useCallback((next) => {
-    setActiveTool(null);
-    setView(next);
-  }, []);
-
-  const goBack = () => {
-    if (activeTool) setActiveTool(null);
-    else setView('home');
-  };
-
-  const ActiveTool = activeTool ? TOOLS[activeTool]?.Component : null;
+  const activeToolCfg = activeTool ? getTool(activeTool) : null;
+  const ActiveTool = activeToolCfg?.Component || null;
   const showBack   = !!activeTool || view !== 'home';
-  const pageName   = activeTool ? TOOLS[activeTool]?.label : VIEW_TITLES[view];
+  const pageName   = activeToolCfg ? activeToolCfg.label : VIEW_TITLES[view];
 
   /* El nombre aparece en la barra solo cuando el titular grande ya no se ve. */
   const titleScrolledOut = useTitleScrolledOut(`${view}:${activeTool}`);
@@ -208,7 +198,7 @@ export default function App() {
       <main className="main-content">
         <ErrorBoundary
           resetKey={`${view}:${activeTool}`}
-          title={activeTool ? `${TOOLS[activeTool].label} ha fallado` : undefined}
+          title={activeToolCfg ? `${activeToolCfg.label} ha fallado` : undefined}
         >
           {ActiveTool ? (
             <Suspense fallback={<ToolFallback />}>
@@ -220,7 +210,7 @@ export default function App() {
             <Settings theme={theme} onToggleTheme={toggleTheme} />
           ) : (
             <Dashboard
-              onSelectTool={openTool}
+              onSelectTool={startFresh}
               onPreloadTool={preloadTool}
               onViewRecent={() => navigate('recent')}
             />
@@ -241,8 +231,8 @@ export default function App() {
       {/* ─── Selector rápido de herramienta (FAB) ─── */}
       <Sheet open={toolsOpen} title="Herramientas" onClose={() => setToolsOpen(false)}>
         <div className="tools-grid">
-          {TOOL_CARDS.map((tool, i) => (
-            <ToolCard key={tool.id} tool={tool} index={i} onSelect={openTool} onPreload={preloadTool} />
+          {TOOLS.map((tool, i) => (
+            <ToolCard key={tool.id} tool={tool} index={i} onSelect={startFresh} onPreload={preloadTool} />
           ))}
         </div>
       </Sheet>

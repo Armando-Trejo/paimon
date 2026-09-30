@@ -796,6 +796,45 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--c-accent
 .upload-hint { font-size: 0.78rem !important; font-weight: 400 !important; color: var(--c-text-2); }
 .hidden-input { display: none; }
 
+/* ── Encadenado: «Continuar en …» ─────────────────────────────────────────
+   Va junto a la accion de guardar, nunca en su lugar: encadenar es lo
+   anadido, guardar sigue siendo lo que la mayoria viene a hacer. Por eso son
+   botones secundarios y no compiten con el dock de accion principal. */
+.chain-next { display: flex; flex-direction: column; }
+.chain-next-row { display: flex; gap: 0.5rem; overflow-x: auto; scrollbar-width: none; }
+.chain-next-row::-webkit-scrollbar { display: none; }
+.chain-next-btn {
+  flex: 0 0 auto;
+  display: inline-flex; align-items: center; gap: 0.5rem;
+  min-height: var(--tap);
+  padding: 0.5rem 0.85rem 0.5rem 0.5rem;
+  border: 1px solid var(--c-border-2);
+  border-radius: var(--radius-pill);
+  background: var(--c-surface);
+  color: var(--c-text);
+  font-size: 0.8rem; font-weight: 600;
+  transition: border-color 0.18s, background 0.18s, transform 0.18s var(--ease-spring);
+}
+.chain-next-btn:hover {
+  border-color: var(--chain-accent);
+  background: var(--c-surface-2);
+}
+.chain-next-btn:active { transform: scale(0.97); }
+/* Icono en su propio circulo, con el color de la herramienta destino: se
+   reconoce a donde va antes de leer la etiqueta. */
+.chain-next-icon {
+  display: grid; place-items: center;
+  width: 30px; height: 30px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--chain-accent) 18%, transparent);
+  color: var(--chain-accent);
+}
+.chain-next-arrow { color: var(--c-text-3); }
+.chain-trail {
+  margin-top: 0.6rem;
+  font-size: 0.7rem; color: var(--c-text-3);
+}
+
 /* ── Reutilizar un trabajo reciente ───────────────────────────────────────
    Ocupa el hueco que quedaba bajo la zona de subida y resuelve el paso que
    obligaba a salir a la galeria para encadenar dos herramientas. */
