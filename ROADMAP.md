@@ -952,8 +952,110 @@ precio de diez veces más píxeles de máscara, y es la decisión que pidió el
 usuario: menos retoque manual a cambio de más espera. «Rápido» sigue ahí para
 cuando la prioridad sea la otra.
 
+### La selección por toque estaba muerta, y era justo el arreglo que faltaba
+
+Petición: «mejoró el resultado del borrado, pero aún confunde algunos elementos
+con el fondo».
+
+Esa confusión no es un umbral mal puesto: la máscara del modelo no se binariza
+en ningún punto (se normaliza min-max), así que un elemento que desaparece es
+una decisión semántica del modelo, no un recorte numérico. Ningún modelo de
+segmentación acierta siempre. Lo que tiene que existir es un camino de
+corrección rápido — y ese camino existía, el modo «seleccionar tocando»
+(SlimSAM), pero estaba roto por tres sitios a la vez.
+
+**Reproducido en la app**, con una figura de prueba cuyo brazo es casi del color
+de la pared:
+
+| | antes | después |
+|---|---|---|
+| cuerpo (contraste alto) | 100% conservado | 100% |
+| brazo (contraste bajo) | **0% conservado** | 71% |
+
+**1. SlimSAM no cargaba, en ningún equipo sin GPU utilizable.**
+
+```
+[sam] wasm/fp16 no carga: Can't create a session. ERROR_CODE: 1
+  Attempting to get index by a name which does not exist:
+  InsertedPrecisionFreeCast_/vision_encoder/.../SimplifiedLayerNormFusion
+```
+
+Fallan el encoder Y el decoder: el grafo fp16 de SlimSAM no lo sabe cargar ONNX
+Runtime en WASM. ¿Por qué se pedía fp16 en un equipo que corre en CPU?
+`pickDtype()` ramificaba sobre `backend.webgpu` —«¿hay GPU?»— cuando lo que
+importa es «¿dónde va a correr esto?». Medido en este equipo:
+
+```
+webgpu: true, maxStorageBuffers: 16  →  heavyWebgpu: false  →  corre en WASM
+pickDtype antiguo → fp16   (pesos de GPU ejecutados en CPU)
+pickDtype nuevo   → quantized
+```
+
+Y el fallback no podía salvarlo porque reintentaba cambiando el DISPOSITIVO:
+ya estaba en `wasm`, así que repetía literalmente lo que acababa de fallar. Lo
+que hay que recorrer es la lista de precisiones. Arreglado en los dos sitios
+que tenían el mismo patrón (`loadSam` y `loadPipeline`), con corte si el fallo
+es del adaptador —cambiar de precisión no arregla un límite de la GPU, solo
+descarga otro modelo para estrellarlo igual.
+
+Efecto colateral medido: «Retrato» pasa de 11,3 MB (`q4f16`) a 6,3 MB
+(`quantized`). En CPU no hay aritmética fp16; preferir formatos enteros es más
+pequeño y más rápido, así que las dos listas de precisión (gama baja y resto)
+se unifican en una.
+
+**2. El toque SUSTITUÍA la máscara entera en vez de corregirla.**
+
+Si el recorte automático acertaba en el 95% de la figura y se dejaba un brazo,
+tocar el brazo tiraba ese 95% y dejaba solo lo que SlimSAM reconociera del
+brazo. Lo contrario de corregir. Ahora se compone: `max` para recuperar, `min`
+para quitar — unión e intersección difusas, que respetan el alfa blando de
+ambos lados sin oscurecer el solape.
+
+Se compone contra la máscara de ANTES de la selección, no contra la actual: los
+toques siguientes refinan la misma región con más puntos, y si la versión
+refinada encoge, acumular sobre el resultado anterior dejaría pegado el
+sobrante del toque previo.
+
+En la barra aparecen las dos direcciones («Recuperar» / «Quitar») en el hueco
+que deja el tamaño de pincel, que en ese modo no significa nada.
+
+**3. La región recuperada volvía con el borde en escalera.**
+
+El decoder resuelve a 256²: binarizar ahí y ampliar a 1280 multiplica cada
+escalón por cinco. Con `binarize: false` llegan los logits interpolados, que
+cruzan el cero de forma continua.
+
+La curva es un **smoothstep sobre una franja acotada, no una sigmoide**. Con
+sigmoide, medido: 329.251 píxeles de fondo pasaron de transparentes a
+semitransparentes — un velo sobre media imagen. Una logística no llega nunca a
+cero, así que en todo el fondo con logit ligeramente negativo devuelve un alfa
+pequeño pero no nulo, y `max` lo sube desde el cero que había. Con smoothstep:
+**7.614 píxeles semitransparentes**, que es una franja de borde, no un velo.
+
+El ancho de la franja no se elige a ojo: se mide el gradiente real de los
+logits donde el campo cruza la frontera y de ahí sale la escala. Comprobado que
+la franja mide lo mismo (2,5 px) con ampliaciones de 1×, 5× y 10×; una escala
+fija habría dado 2,5 / 12,5 / 25 px. Después, filtro guiado contra los píxeles
+reales — el mismo tratamiento que ya recibe la máscara automática, para que una
+región recuperada a mano no se note por tener peor borde.
+
+**Nombre duplicado, de paso.** Al reordenar el catálogo la sesión anterior,
+U²-Netp pasó a llamarse «Rápido» — etiqueta que ya llevaba BiRefNet Lite. En un
+equipo sin GPU eso ponía «Rápido necesita una GPU» justo debajo de un chip
+«Rápido» disponible. BiRefNet Lite pasa a «Equilibrado».
+
 ### Pendiente
 
+- **La descontaminación de color no llega al archivo exportado.** `refineAlpha`
+  descuenta el color del fondo de la franja semitransparente, pero la
+  exportación recompone desde el ORIGINAL a resolución completa (`origFullRef`)
+  con solo el alfa de la máscara, así que ese trabajo se descarta. El alfa sí
+  llega, que es lo que más se nota, pero al pegar sobre un fondo muy distinto
+  puede quedar orla. Arreglarlo bien pide descontaminar a resolución completa
+  en el momento de exportar.
+- **El fallback entre precisiones no está probado en vivo**: el arreglo de raíz
+  (elegir la precisión por dispositivo) hace que no llegue a dispararse en este
+  equipo. Verificado por lectura y lint, no por ejecución.
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y
   tamaño razonable; Swin2SR cubre el caso por ahora.
 - **Procesado por lotes**: aplicar la misma operación a varias imágenes.

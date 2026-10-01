@@ -30,7 +30,77 @@ export const SAM_MODEL = {
   sizeMB: { quantized: 13.2, fp16: 19.8, fp32: 38 },
 };
 
+/* Ancho de la franja semitransparente que se le pide al borde, en píxeles de
+   la imagen. Dos píxeles y medio no es un gusto estético: es el mínimo para
+   que el filtro guiado tenga algo que modelar después. Con franja de cero,
+   refinar no refina nada — ese error ya se cometió una vez en el recorte
+   automático, donde endurecer antes de descontaminar dejaba exactamente cero
+   píxeles semitransparentes sobre los que trabajar. */
+const SOFT_BAND_PX = 2.5;
+
+/**
+ * Logits de SAM → alfa 0..255 con una franja blanda de ancho conocido.
+ *
+ * El decoder resuelve a 256². Binarizar ahí y ampliar a 1280 multiplica cada
+ * escalón por cinco, y eso es precisamente el borde en escalera. Con
+ * `binarize: false` lo que llega son los logits ya interpolados, que cruzan el
+ * cero de forma continua: queda convertirlos en alfa sin volver a endurecerlos.
+ *
+ * No se puede normalizar por min-max como en el recorte automático, porque
+ * aquí el cero NO es un extremo del rango sino la frontera que decidió el
+ * modelo; reescalarla la movería.
+ *
+ * La curva es un smoothstep sobre una franja ACOTADA, no una sigmoide. Con
+ * sigmoide medido: 329.000 píxeles de fondo pasaron de transparentes a
+ * semitransparentes, un velo sobre media imagen. El motivo es que una
+ * logística no llega nunca a cero: en todo el fondo donde el logit es
+ * ligeramente negativo devuelve un alfa pequeño pero distinto de cero, y al
+ * unirlo con `max` ese valor sube desde el cero que había. El smoothstep
+ * alcanza el 0 y el 255 exactos y además entra en ellos con pendiente nula,
+ * así que no deja costura donde se junta con la zona plana.
+ *
+ * El ancho de la franja no se elige a ojo. Un valor fijo daría bordes duros en
+ * una imagen y borrosos en otra, porque el gradiente de los logits depende de
+ * cuánto se amplió la salida del decoder. Se mide el gradiente REAL justo
+ * donde el campo cruza la frontera —los píxeles cuyo vecino tiene signo
+ * contrario— y de ahí sale la escala que produce la franja pedida.
+ */
+function softenLogits(plane, w, h) {
+  let sum = 0, count = 0;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w - 1; x++) {
+      const a = plane[row + x], b = plane[row + x + 1];
+      if ((a < 0) !== (b < 0)) { sum += Math.abs(b - a); count++; }
+    }
+  }
+  for (let y = 0; y < h - 1; y++) {
+    const row = y * w, next = row + w;
+    for (let x = 0; x < w; x++) {
+      const a = plane[row + x], b = plane[next + x];
+      if ((a < 0) !== (b < 0)) { sum += Math.abs(b - a); count++; }
+    }
+  }
+  /* La franja ocupa ±half en logits. Para que mida B píxeles con un gradiente
+     de g logits por píxel: half = g·B/2. */
+  const grad = count ? sum / count : 1;
+  const half = Math.max(1e-3, (grad * SOFT_BAND_PX) / 2);
+
+  const alpha = new Uint8ClampedArray(w * h);
+  for (let i = 0; i < alpha.length; i++) {
+    const v = plane[i];
+    if (v <= -half) { alpha[i] = 0; continue; }
+    if (v >= half)  { alpha[i] = 255; continue; }
+    const u = (v / half + 1) / 2;              // 0..1 dentro de la franja
+    alpha[i] = 255 * u * u * (3 - 2 * u);      // smoothstep
+  }
+  return alpha;
+}
+
 let _cached = null;   // { model, processor, key }
+/* Combinaciones `dispositivo::dtype` que ya se sabe que no cargan en esta
+   sesión. Sin esta lista, cada toque reintentaría una descarga condenada. */
+const _brokenCombos = new Set();
 /* Que SlimSAM cargue en WebGPU no garantiza que corra: los límites del
    adaptador solo se comprueban al compilar los shaders, o sea en la primera
    inferencia. Si revienta ahí, se recuerda para no volver a intentarlo. */
@@ -50,33 +120,51 @@ export async function getSamSizeMB() {
 
 async function loadSam(onProgress, forceDevice) {
   const backend = await detectBackend();
-  const dtype = pickDtype(backend, SAM_MODEL);
-  /* Mismo prechequeo que en el recorte: SlimSAM compila los mismos shaders. */
+  /* El dispositivo se decide ANTES que la precisión, porque la precisión
+     depende de él. Mismo prechequeo que en el recorte: SlimSAM compila los
+     mismos shaders. */
   const device = forceDevice || (_webgpuBroken || !backend.heavyWebgpu ? 'wasm' : 'webgpu');
-  const key = `${device}::${dtype}`;
-  if (_cached?.key === key) return _cached;
+  const preferred = pickDtype(backend, SAM_MODEL, device);
 
-  const { SamModel, AutoProcessor } = await getTransformers();
-  const opts = {
-    device,
-    dtype,
-    progress_callback: downloadProgress(onProgress),
-  };
+  /* Lo que hay que recorrer al fallar es la lista de PRECISIONES, no la de
+     dispositivos. El fallback anterior solo cambiaba el dispositivo: en un
+     equipo sin WebGPU utilizable `device` ya valía 'wasm', así que el
+     reintento repetía literalmente lo que acababa de fallar. Con el encoder
+     fp16 de SlimSAM —que ONNX Runtime WASM no sabe cargar— eso dejaba la
+     selección por toque inservible sin que nada lo explicara. */
+  const order = [preferred, ...SAM_MODEL.dtypes.filter((d) => d !== preferred)];
 
-  let model;
-  let used = device;
-  try {
-    model = await SamModel.from_pretrained(SAM_MODEL.hfModel, opts);
-  } catch (err) {
-    console.warn(`[sam] ${device}/${dtype} no carga, usando wasm:`, err?.message);
-    _webgpuBroken = true;
-    used = 'wasm';
-    model = await SamModel.from_pretrained(SAM_MODEL.hfModel, { ...opts, device: 'wasm' });
+  for (const dtype of order) {
+    const key = `${device}::${dtype}`;
+    if (_cached?.key === key) return _cached;
+    if (_brokenCombos.has(key)) continue;
+
+    try {
+      const { SamModel, AutoProcessor } = await getTransformers();
+      const model = await SamModel.from_pretrained(SAM_MODEL.hfModel, {
+        device,
+        dtype,
+        progress_callback: downloadProgress(onProgress),
+      });
+      const processor = await AutoProcessor.from_pretrained(SAM_MODEL.hfModel);
+      _cached = { model, processor, key };
+      return _cached;
+    } catch (err) {
+      console.warn(`[sam] ${key} no carga:`, err?.message);
+      _brokenCombos.add(key);
+      if (device === 'webgpu') {
+        _webgpuBroken = true;
+        /* Si lo que falla es el ADAPTADOR y no el grafo, probar otra precisión
+           aquí sería descargar otro modelo entero para estrellarlo igual. */
+        if (isWebGpuLimitError(err)) break;
+      }
+    }
   }
-  const processor = await AutoProcessor.from_pretrained(SAM_MODEL.hfModel);
 
-  _cached = { model, processor, key: `${used}::${dtype}` };
-  return _cached;
+  /* Agotadas las precisiones en la GPU, queda la CPU. Al revés no tiene
+     sentido: si la CPU no puede con un formato, la GPU tampoco. */
+  if (device === 'webgpu') return loadSam(onProgress, 'wasm');
+  throw new Error('Ningún formato de SlimSAM carga en este dispositivo.');
 }
 
 /**
@@ -90,7 +178,9 @@ async function loadSam(onProgress, forceDevice) {
  *   dispose:()=>void
  * }>}
  *   `segment` recibe puntos en píxeles de la imagen ORIGINAL y devuelve la
- *   máscara como alfa (0..255) del tamaño de la imagen original.
+ *   máscara como alfa (0..255) del tamaño de la imagen original, con el borde
+ *   ya blando — no binarizado. Quien la recibe decide si la suma o la resta a
+ *   la máscara que ya tenía; esta función no compone nada.
  */
 export async function createClickSegmenter(sourceUrl, { onProgress } = {}) {
   const report = (pct, phase) => onProgress?.(pct, phase);
@@ -151,10 +241,14 @@ export async function createClickSegmenter(sourceUrl, { onProgress } = {}) {
         input_labels,
       });
 
+      /* `binarize: false` devuelve los logits interpolados en vez de un
+         booleano por píxel. Es la diferencia entre un borde con escalera y un
+         borde con franja. */
       const masks = await processor.post_process_masks(
         pred_masks,
         inputs.original_sizes,
-        inputs.reshaped_input_sizes
+        inputs.reshaped_input_sizes,
+        { binarize: false }
       );
 
       // SAM propone 3 máscaras por punto (objeto / parte / subparte). Se toma
@@ -168,9 +262,7 @@ export async function createClickSegmenter(sourceUrl, { onProgress } = {}) {
       const [, , h, w] = mask.dims;
       const plane = mask.data.subarray(best * h * w, (best + 1) * h * w);
 
-      const alpha = new Uint8ClampedArray(h * w);
-      for (let i = 0; i < alpha.length; i++) alpha[i] = plane[i] ? 255 : 0;
-      return alpha;
+      return softenLogits(plane, w, h);
     },
 
     dispose() {

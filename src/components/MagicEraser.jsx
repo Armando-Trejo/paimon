@@ -1,9 +1,10 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { Download, Eraser, Brush, Undo2, Redo2, Loader2, AlertTriangle, Zap, Columns2, HardDriveDownload, SlidersHorizontal, Crosshair, Maximize2 } from 'lucide-react';
+import { Download, Eraser, Brush, Undo2, Redo2, Loader2, AlertTriangle, Zap, Columns2, HardDriveDownload, SlidersHorizontal, Crosshair, Maximize2, Plus, Minus } from 'lucide-react';
 import { downloadAndSaveFile, compressImageIfNeeded } from '../utils/downloadHelper';
 import { removeBackground, BG_MODELS, getModelBadgeLabels, getAvailableModels, getHiddenModelReason } from '../engine/backgroundRemoval';
 import { isAbortError } from '../engine/abort';
 import { createClickSegmenter } from '../engine/clickSegment';
+import { guideFromRgba, guidedFilter } from '../engine/matting';
 import { useCanvasGestures } from '../utils/useCanvasGestures';
 import { tapLight, tapMedium, notifySuccess, notifyError } from '../utils/haptics';
 import OfflineModels from './OfflineModels';
@@ -86,6 +87,12 @@ export default function MagicEraser() {
      el render no repinta, y el mensaje de ayuda tiene que cambiar tras el
      primer toque. */
   const [samPointCount, setSamPointCount] = useState(0);
+  /* Dirección de la selección: recuperar lo que el recorte se comió o quitar
+     lo que dejó de más. Las dos cosas pasan, y una sola no sirve. */
+  const [samOp, setSamOp] = useState('add');   // add | subtract
+  /* Máscara de ANTES de empezar esta selección. Es lo que permite que el
+     segundo toque refine la misma región en lugar de apilar otra encima. */
+  const samBaseRef = useRef(null);
   const [brushSize, setBrushSize] = useState(30);
   const [history, setHistory]     = useState([]);   // Uint8ClampedArray[] (solo alfa)
   const [historyStep, setHistoryStep] = useState(-1);
@@ -352,21 +359,60 @@ export default function MagicEraser() {
     }
   }, []);
 
-  /** Escribe una máscara de alfa (0..255) sobre la capa de máscara. */
-  const applyAlphaMask = (alpha) => {
+  /**
+   * Afina el borde de una región de SAM contra los píxeles reales.
+   *
+   * El decoder resuelve a 256²: ampliado al lienzo, su contorno cae CERCA del
+   * borde real pero no encima. El filtro guiado lo recoloca sobre el borde que
+   * de verdad hay en la imagen — el mismo tratamiento que ya recibe la máscara
+   * del recorte automático, así que una región recuperada a mano no se
+   * distingue del resto por tener el borde peor.
+   */
+  const refineRegion = (region, w, h) => {
+    const base = baseRef.current;
+    if (!base) return region;
+    const rgba = base.getContext('2d', { willReadFrequently: true })
+      .getImageData(0, 0, w, h).data;
+    const n = w * h;
+    const soft = new Float32Array(n);
+    for (let i = 0; i < n; i++) soft[i] = region[i] / 255;
+    const refined = guidedFilter(guideFromRgba(rgba, n), soft, w, h, 3, 1e-4);
+    const out = new Uint8ClampedArray(n);
+    for (let i = 0; i < n; i++) out[i] = refined[i] * 255;
+    return out;
+  };
+
+  /**
+   * Suma o resta la región señalada a la máscara que YA había.
+   *
+   * Aquí estaba el fallo que dejaba esta herramienta sin servir: la región de
+   * SAM SUSTITUÍA la máscara entera. Si el recorte automático acertaba en el
+   * 95% de la figura y se dejaba un brazo, tocar el brazo tiraba ese 95% y
+   * dejaba solo lo que SAM reconociera del brazo — lo contrario de corregir.
+   *
+   * Se compone contra la máscara de antes de esta selección, no contra la
+   * actual: los toques siguientes refinan la MISMA región con más puntos, y si
+   * la versión refinada encoge, acumular sobre el resultado anterior dejaría
+   * pegado el sobrante del toque previo.
+   */
+  const composeSamRegion = (region, op) => {
     const mask = maskRef.current;
-    if (!mask || !alpha) return;
+    const prev = samBaseRef.current;
+    if (!mask || !prev || !region) return;
     const { width: w, height: h } = mask;
-    if (alpha.length !== w * h) return;
-    const ctx = mask.getContext('2d', { willReadFrequently: true });
-    const img = ctx.createImageData(w, h);
-    for (let p = 0; p < w * h; p++) {
-      const i = p * 4;
-      img.data[i] = img.data[i + 1] = img.data[i + 2] = 255;
-      img.data[i + 3] = alpha[p];
+    if (region.length !== w * h || prev.length !== w * h) return;
+
+    const add = featherEdges ? refineRegion(region, w, h) : region;
+    const out = new Uint8ClampedArray(w * h);
+    /* Unión e intersección difusas. `max`/`min` respetan el alfa blando de
+       ambos lados; sumar oscurecería el solape y dejaría una costura justo
+       donde las dos máscaras coinciden. */
+    if (op === 'subtract') {
+      for (let p = 0; p < out.length; p++) out[p] = Math.min(prev[p], 255 - add[p]);
+    } else {
+      for (let p = 0; p < out.length; p++) out[p] = Math.max(prev[p], add[p]);
     }
-    ctx.putImageData(img, 0, 0);
-    renderDisplay();
+    restoreMask(out);
   };
 
   /** Un toque en modo selección: añade el punto y vuelve a resolver. */
@@ -374,11 +420,13 @@ export default function MagicEraser() {
     const seg = await ensureSegmenter();
     if (!seg) return;
     const { x, y } = getCanvasPos(e);
+    // Primer toque de la selección: se congela el punto de partida.
+    if (!samPoints.current.length) samBaseRef.current = snapshotMask();
     samPoints.current = [...samPoints.current, { x, y, positive: true }];
     setSamPointCount(samPoints.current.length);
     try {
-      const alpha = await seg.segment(samPoints.current);
-      applyAlphaMask(alpha);
+      const region = await seg.segment(samPoints.current);
+      composeSamRegion(region, samOp);
       pushHistory();
       tapLight();
     } catch (err) {
@@ -392,8 +440,20 @@ export default function MagicEraser() {
      Es un evento, no un efecto derivado del estado. */
   const changeMode = useCallback((mode) => {
     samPoints.current = [];
+    samBaseRef.current = null;
     setSamPointCount(0);
     setBrushMode(mode);
+    tapLight();
+  }, []);
+
+  /* Cambiar de dirección también empieza una selección nueva: los puntos
+     acumulados describen una región que se estaba SUMANDO, y reutilizarlos
+     para restar borraría lo que se acababa de recuperar. */
+  const changeSamOp = useCallback((op) => {
+    samPoints.current = [];
+    samBaseRef.current = null;
+    setSamPointCount(0);
+    setSamOp(op);
     tapLight();
   }, []);
 
@@ -561,6 +621,7 @@ export default function MagicEraser() {
     samRef.current?.dispose?.();
     samRef.current = null;
     samPoints.current = [];
+    samBaseRef.current = null;
     setSamPointCount(0);
     setSamState('idle');
   };
@@ -736,8 +797,28 @@ export default function MagicEraser() {
             </div>
 
             {/* El tamaño de pincel no significa nada cuando el toque se lo
-                pasa a un modelo, así que el control desaparece. */}
-            {brushMode !== 'select' && (
+                pasa a un modelo. En su hueco va lo único que sí hay que
+                decidir en ese modo: hacia dónde va la corrección. */}
+            {brushMode === 'select' ? (
+              <div className="tool-group" role="group" aria-label="Dirección de la selección">
+                <button
+                  className={`chip${samOp === 'add' ? ' active' : ''}`}
+                  onClick={() => changeSamOp('add')}
+                  aria-pressed={samOp === 'add'}
+                  title="Devolver a la figura lo que el recorte se comió"
+                >
+                  <Plus size={14} /> Recuperar
+                </button>
+                <button
+                  className={`chip${samOp === 'subtract' ? ' active' : ''}`}
+                  onClick={() => changeSamOp('subtract')}
+                  aria-pressed={samOp === 'subtract'}
+                  title="Quitar lo que el recorte dejó de más"
+                >
+                  <Minus size={14} /> Quitar
+                </button>
+              </div>
+            ) : (
               <div className="tool-group">
                 <span className="slider-label">Tamaño:</span>
                 <input type="range" min="5" max="120" value={brushSize}
@@ -845,8 +926,10 @@ export default function MagicEraser() {
                 : samState === 'error'
                   ? 'No se pudo cargar la selección por toque. Usa los pinceles.'
                   : samPointCount
-                    ? 'Toca otra parte del sujeto para afinar la selección.'
-                    : 'Toca el sujeto que quieres conservar.'}
+                    ? 'Toca otra parte de esa misma zona para afinarla.'
+                    : samOp === 'add'
+                      ? 'Toca lo que el recorte se haya comido para devolverlo.'
+                      : 'Toca lo que haya quedado de más para quitarlo.'}
             </p>
           )}
         </div>

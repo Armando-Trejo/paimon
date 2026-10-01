@@ -99,8 +99,11 @@ export const BG_MODELS = {
 
   fast: {
     id: 'fast',
-    label: 'Rápido',
-    desc: 'BiRefNet Lite — equilibrio ideal para móvil',
+    /* No «Rápido»: esa etiqueta ya la lleva U²-Netp desde que se reordenó el
+       catálogo, y con las dos iguales el aviso de abajo quedaba absurdo —
+       «Rápido necesita una GPU» justo debajo de un chip «Rápido» disponible. */
+    label: 'Equilibrado',
+    desc: 'BiRefNet Lite a 1024² — con GPU, detalle alto a buena velocidad.',
     badgeCls: 'badge-fast',
     hfModel: 'onnx-community/BiRefNet_lite-ONNX',
     license: 'MIT',
@@ -199,11 +202,13 @@ const _webgpuBroken = new Set();
 /** Carga (o reutiliza) el pipeline de recorte con el backend/dtype óptimo. */
 async function loadPipeline(modelCfg, onProgress, forceDevice) {
   const backend = await detectBackend();
-  const dtype = pickDtype(backend, modelCfg);
-  /* `heavyWebgpu` ya descarta los adaptadores que no pueden con los shaders de
-     estos modelos, así que normalmente no se llega siquiera a intentarlo. */
+  /* El dispositivo primero, la precisión después: pedir fp16 (pensado para
+     GPU) y acabar ejecutándolo en WASM era descargar el doble de peso para
+     correr más lento. `heavyWebgpu` ya descarta los adaptadores que no pueden
+     con los shaders de estos modelos. */
   const device = forceDevice
     || (_webgpuBroken.has(modelCfg.hfModel) || !backend.heavyWebgpu ? 'wasm' : 'webgpu');
+  const dtype = pickDtype(backend, modelCfg, device);
   const cacheKey = `${modelCfg.hfModel}::${device}::${dtype}`;
 
   if (_loaded.has(cacheKey)) return _loaded.get(cacheKey);
@@ -223,21 +228,36 @@ async function loadPipeline(modelCfg, onProgress, forceDevice) {
     progress_callback: downloadProgress(onProgress),
   };
 
-  let pipe;
-  try {
-    pipe = await pipeline('background-removal', modelCfg.hfModel, opts);
-  } catch (err) {
-    // Un dtype declarado puede fallar de todas formas por una op no soportada
-    // en este backend (típico en WebGPU). Se reintenta en WASM antes de rendirse.
-    console.warn(`[bg] ${device}/${dtype} no carga, reintentando en wasm:`, err?.message);
-    _webgpuBroken.add(modelCfg.hfModel);
-    pipe = await pipeline('background-removal', modelCfg.hfModel, { ...opts, device: 'wasm' });
-    _loaded.set(`${modelCfg.hfModel}::wasm::${dtype}`, pipe);
-    return pipe;
+  /* Un dtype declarado puede fallar de todas formas: por una op no soportada
+     en este backend (típico en WebGPU) o porque el grafo de ese formato no lo
+     acepta el runtime. Lo que se recorre entonces son las PRECISIONES que el
+     repo publica, no los dispositivos: reintentar en WASM cuando ya se estaba
+     en WASM es repetir el mismo fallo. */
+  const order = [dtype, ...(modelCfg.dtypes || []).filter((d) => d !== dtype)];
+  let lastErr;
+
+  for (const dt of order) {
+    const key = `${modelCfg.hfModel}::${device}::${dt}`;
+    if (_loaded.has(key)) return _loaded.get(key);
+    try {
+      const pipe = await pipeline('background-removal', modelCfg.hfModel, { ...opts, dtype: dt });
+      _loaded.set(key, pipe);
+      return pipe;
+    } catch (err) {
+      console.warn(`[bg] ${device}/${dt} no carga:`, err?.message);
+      lastErr = err;
+      if (device === 'webgpu') {
+        _webgpuBroken.add(modelCfg.hfModel);
+        /* Un límite del adaptador no lo arregla cambiar de precisión: se baja
+           a CPU en vez de descargar las otras variantes para nada. */
+        if (isWebGpuLimitError(err)) break;
+      }
+    }
   }
 
-  _loaded.set(cacheKey, pipe);
-  return pipe;
+  // Agotadas las precisiones en la GPU, queda la CPU.
+  if (device === 'webgpu') return loadPipeline(modelCfg, onProgress, 'wasm');
+  throw lastErr || new Error(`${modelCfg.label} no carga en este dispositivo.`);
 }
 
 /* Sesiones ONNX crudas: { url: InferenceSession } */

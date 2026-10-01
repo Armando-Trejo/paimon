@@ -65,6 +65,18 @@ export async function detectBackend() {
 }
 
 /**
+ * Dispositivo con el que va a CORRER de verdad un modelo de segmentación.
+ *
+ * No es lo mismo que `backend.device`. Que exista un adaptador WebGPU no
+ * significa que vaya a usarse: si no llega a los 17 búferes por shader, el
+ * modelo acaba en la CPU. Quien elija la precisión necesita saber dónde va a
+ * correr el modelo, no si el equipo tiene GPU.
+ */
+export function runDevice(backend) {
+  return backend.heavyWebgpu ? 'webgpu' : 'wasm';
+}
+
+/**
  * Elige la precisión (dtype) con la que descargar y ejecutar un modelo.
  *
  * Antes esta función devolvía 'fp16' para todo. El motivo era correcto pero se
@@ -79,27 +91,40 @@ export async function detectBackend() {
  * repo (`dtypes`, verificado contra la API de Hugging Face) y aquí se elige el
  * más adecuado al dispositivo. Sin adivinar: si no está declarado, no se pide.
  *
+ * El tercer parámetro es el dispositivo REAL, y no es un detalle: esta función
+ * ramificaba sobre `backend.webgpu` —«¿hay GPU?»— cuando lo que importa es
+ * «¿dónde va a correr esto?». En un equipo con adaptador WebGPU limitado a 16
+ * búferes, el modelo cae a la CPU pero `backend.webgpu` sigue siendo `true`,
+ * así que se pedían pesos fp16 pensados para GPU y se ejecutaban en WASM. En
+ * SlimSAM eso no era solo un desperdicio: el grafo fp16 del encoder NO carga
+ * en ONNX Runtime WASM —falla al fusionar las capas de normalización— y la
+ * selección por toque quedaba muerta en esos equipos.
+ *
  * @param {{webgpu:boolean, lowEnd:boolean, isMobile:boolean}} backend
  * @param {{dtypes?: string[]}} [modelCfg]  entrada del catálogo del modelo
+ * @param {'webgpu'|'wasm'} [device]  dónde va a correr; por defecto, el real
  * @returns {string} dtype a pedir a Transformers.js
  */
-export function pickDtype(backend, modelCfg = {}) {
+export function pickDtype(backend, modelCfg = {}, device = runDevice(backend)) {
   const available = modelCfg.dtypes?.length ? modelCfg.dtypes : ['fp16'];
   const has = (d) => available.includes(d);
 
   // Con GPU la aritmética fp16 es nativa y la cuantización no acelera: se
   // prefiere fp16 por calidad. fp32 solo si el repo no publica nada mejor.
-  if (backend.webgpu) {
+  if (device === 'webgpu') {
     if (has('fp16')) return 'fp16';
     if (has('q4f16')) return 'q4f16';
     return has('fp32') ? 'fp32' : available[0];
   }
 
-  // Sin GPU manda el peso de descarga y la RAM. En gama baja se baja todo lo
-  // que el repo permita; en el resto se acepta un intermedio.
-  const order = backend.lowEnd
-    ? ['quantized', 'uint8', 'q4f16', 'q4', 'int8', 'bnb4', 'fp16', 'fp32']
-    : ['q4f16', 'quantized', 'uint8', 'fp16', 'q4', 'int8', 'bnb4', 'fp32'];
+  /* Sin GPU, PRIMERO los formatos enteros y al final los que calculan en fp16.
+     Había dos listas —una para gama baja y otra para el resto— y la segunda
+     ponía `q4f16` por delante «para aceptar un intermedio». Pero en CPU no hay
+     aritmética fp16: ONNX Runtime WASM la emula cuando puede, y cuando no, ni
+     carga el grafo. Es literalmente lo que mató a SlimSAM en este equipo. La
+     cuantización entera, además, pesa menos y corre más rápido en CPU, así que
+     la distinción entre gamas no estaba comprando nada. */
+  const order = ['quantized', 'uint8', 'int8', 'q4', 'bnb4', 'q4f16', 'fp16', 'fp32'];
 
   return order.find(has) ?? available[0];
 }
