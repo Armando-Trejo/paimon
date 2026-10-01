@@ -59,7 +59,7 @@ export default function MagicEraser() {
   const [progressPercent, setProgressPercent] = useState(0);
   const [progressPhaseText, setProgressPhaseText] = useState('');
   const [error, setError]                     = useState(null);
-  const [modelId, setModelId]                 = useState('fast');
+  const [modelId, setModelId]                 = useState('general');
   const [featherEdges, setFeatherEdges]       = useState(true);
   const [bgFill, setBgFill]                   = useState('transparent'); // 'transparent' | hex
   const [showComparison, setShowComparison]   = useState(false);

@@ -920,6 +920,38 @@ con la máscara ya a la resolución de la imagen no hay detalle que ganar y
 duplicaría los 11 s. Una sola sesión ONNX residente, como con los pipelines:
 42 MB sumados a otro modelo cargado son otra vez `bad_alloc`.
 
+### «General» pasa a ser el más exacto, no el más rápido (hecho)
+
+Petición: que la opción por defecto dé el mejor resultado posible y que el
+usuario solo tenga que retocar en casos concretos. Eso invierte el criterio con
+el que estaba ordenado el catálogo.
+
+| | Antes | Ahora |
+|---|---|---|
+| **General** | U²-Netp 320² | **ISNet 1024²** |
+| Rápido | — | U²-Netp 320² |
+| Retrato | MODNet 512² | MODNet 512² |
+
+El primero de la lista es el que se preselecciona en un dispositivo sin GPU, así
+que el orden del catálogo ES la decisión por defecto. La detección automática
+también deja de sugerir modelos que no arrancan y apunta a «General».
+
+**Comprobado que no hay pérdida en la exportación.** La preocupación era que una
+máscara de 1024² aplicada a un original de 1920 reintrodujera el escalonado.
+Medido sobre la exportación real a 1920×1920:
+
+- **259.726 píxeles semitransparentes conservados** — el antialias sobrevive al
+  escalado, que es lo que distingue un borde suave de una escalera.
+- 10 saltos bruscos en 384 filas analizadas, sobre un borde casi vertical.
+
+El escalonado venía de los 320², no del escalado en sí: un alfa ya suavizado se
+amplía suave. La máscara se sigue aplicando al original a resolución completa.
+
+**Lo que cuesta:** la opción por defecto pasa de ~5 s a ~15 s por CPU. Es el
+precio de diez veces más píxeles de máscara, y es la decisión que pidió el
+usuario: menos retoque manual a cambio de más espera. «Rápido» sigue ahí para
+cuando la prioridad sea la otra.
+
 ### Pendiente
 
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y

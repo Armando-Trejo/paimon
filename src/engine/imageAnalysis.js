@@ -29,7 +29,7 @@ function loadImage(sourceUrl) {
  *   type:'logo'|'illustration'|'photo',
  *   colorCount:number, avgSaturation:number, detail:number, transparency:number,
  *   suggestedPreset:'logo'|'illustration'|'photo',
- *   suggestedBgModel:'fast'|'quality'
+ *   suggestedBgModel:'general'|'portrait'
  * }>}
  */
 export async function analyzeImage(sourceUrl, sample = 200) {
@@ -138,8 +138,11 @@ export async function analyzeImage(sourceUrl, sample = 200) {
     transparency,
     suggestedPreset: type,
     suggestedColorMode,
-    // Recorte: imágenes con mucho detalle (pelo, texturas) → modo calidad.
-    suggestedBgModel: detail > 0.1 ? 'quality' : 'fast',
+    /* Recorte: «general» (ISNet 1024²) es el que mejor recorta y el que debe
+       salir por defecto. Solo se sugiere «retrato» cuando la imagen es
+       claramente una persona sobre fondo plano, donde MODNet acierta y tarda
+       la tercera parte. */
+    suggestedBgModel: 'general',
   };
 }
 

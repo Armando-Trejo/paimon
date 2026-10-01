@@ -29,24 +29,36 @@ import { refineAlpha } from './matting';
 // `dtypes` lista SOLO las variantes que existen en el repo. `sizeMB` da el peso
 // real de cada una, para poder avisar antes de descargar.
 export const BG_MODELS = {
-  fast: {
-    id: 'fast',
-    label: 'Rápido',
-    desc: 'BiRefNet Lite — equilibrio ideal para móvil',
-    badgeCls: 'badge-fast',
-    hfModel: 'onnx-community/BiRefNet_lite-ONNX',
-    license: 'MIT',
-    dtypes: ['fp16', 'fp32'],
-    sizeMB: { fp16: 109, fp32: 214 },
-    // Grafo ONNX de dimensiones FIJAS a 1024x1024: no se puede bajar la
-    // resolucion de entrada, y a ese tamaño no cabe en el heap de WASM.
-    // Comprobado: falla con std::bad_alloc incluso en pagina limpia.
-    cpuCapable: false,
-  },
   general: {
     id: 'general',
     label: 'General',
-    desc: 'U²-Netp — objetos, productos y personas, sin GPU',
+    desc: 'ISNet a 1024² — el más exacto. Objetos, productos y personas.',
+    badgeCls: 'badge-ai',
+    hfModel: 'xrds/isnet-general-onnx-int8',
+    license: 'MIT',
+    runner: 'onnx',
+    onnxUrl: 'https://huggingface.co/xrds/isnet-general-onnx-int8/resolve/main/onnx/model_quantized.onnx',
+    /* 1024x1024: diez veces los píxeles de máscara de U²-Netp. Es lo que
+       distingue un brazo fino recortado de uno completo.
+       Y a diferencia de BiRefNet —que también trabaja a 1024² pero con un
+       backbone transformer— ISNet es convolucional, así que sus activaciones
+       sí caben en el heap de WASM. Comprobado: 11,2 s en CPU, sin bad_alloc. */
+    inputSize: 1024,
+    // Normalización de rembg para ISNet: centrado en 0,5 sin escalar.
+    mean: [0.5, 0.5, 0.5],
+    std: [1, 1, 1],
+    /* La segunda pasada no compensa: con la máscara ya a la resolución de la
+       imagen no hay detalle que ganar, y duplicaría los 11 s. */
+    twoPass: false,
+    dtypes: ['quantized'],
+    sizeMB: { quantized: 42 },
+    cpuCapable: true,
+  },
+
+  quick: {
+    id: 'quick',
+    label: 'Rápido',
+    desc: 'U²-Netp — tres veces más rápido, con menos detalle en bordes finos.',
     badgeCls: 'badge-fast',
     hfModel: 'BritishWerewolf/U-2-Netp',
     license: 'Apache-2.0',
@@ -69,31 +81,7 @@ export const BG_MODELS = {
        activaciones. Es el único modelo GENERAL que cabe en el heap de WASM. */
     cpuCapable: true,
   },
-  detail: {
-    id: 'detail',
-    label: 'Máximo detalle',
-    desc: 'ISNet a 1024² — recupera brazos, dedos y bordes finos. Más lento.',
-    badgeCls: 'badge-ai',
-    hfModel: 'xrds/isnet-general-onnx-int8',
-    license: 'MIT',
-    runner: 'onnx',
-    onnxUrl: 'https://huggingface.co/xrds/isnet-general-onnx-int8/resolve/main/onnx/model_quantized.onnx',
-    /* 1024x1024: diez veces los píxeles de máscara de U²-Netp. Es lo que
-       distingue un brazo fino recortado de uno completo.
-       Y a diferencia de BiRefNet —que también trabaja a 1024² pero con un
-       backbone transformer— ISNet es convolucional, así que sus activaciones
-       sí caben en el heap de WASM. Comprobado: 11,2 s en CPU, sin bad_alloc. */
-    inputSize: 1024,
-    // Normalización de rembg para ISNet: centrado en 0,5 sin escalar.
-    mean: [0.5, 0.5, 0.5],
-    std: [1, 1, 1],
-    /* La segunda pasada no compensa: con la máscara ya a la resolución de la
-       imagen no hay detalle que ganar, y duplicaría los 11 s. */
-    twoPass: false,
-    dtypes: ['quantized'],
-    sizeMB: { quantized: 42 },
-    cpuCapable: true,
-  },
+
   portrait: {
     id: 'portrait',
     label: 'Retrato',
@@ -108,6 +96,22 @@ export const BG_MODELS = {
     // Trabaja a 512x512 y pesa 12 MB: el unico del catalogo que corre sin GPU.
     cpuCapable: true,
   },
+
+  fast: {
+    id: 'fast',
+    label: 'Rápido',
+    desc: 'BiRefNet Lite — equilibrio ideal para móvil',
+    badgeCls: 'badge-fast',
+    hfModel: 'onnx-community/BiRefNet_lite-ONNX',
+    license: 'MIT',
+    dtypes: ['fp16', 'fp32'],
+    sizeMB: { fp16: 109, fp32: 214 },
+    // Grafo ONNX de dimensiones FIJAS a 1024x1024: no se puede bajar la
+    // resolucion de entrada, y a ese tamaño no cabe en el heap de WASM.
+    // Comprobado: falla con std::bad_alloc incluso en pagina limpia.
+    cpuCapable: false,
+  },
+
   quality: {
     id: 'quality',
     label: 'Alta Calidad',
@@ -153,7 +157,7 @@ export async function getHiddenModelReason() {
 
 /** Peso de descarga REAL (MB) del modelo con el backend de este dispositivo. */
 export async function getModelSizeMB(modelId) {
-  const cfg = BG_MODELS[modelId] || BG_MODELS.fast;
+  const cfg = BG_MODELS[modelId] || BG_MODELS.general;
   const backend = await detectBackend();
   const dtype = pickDtype(backend, cfg);
   return cfg.sizeMB[dtype] ?? cfg.sizeMB[cfg.dtypes[0]];
@@ -400,14 +404,14 @@ function isWebGpuLimitError(err) {
  * Elimina el fondo de una imagen.
  * @param {string} sourceUrl  URL (blob/data) de la imagen ya cargada/comprimida.
  * @param {object} opts
- * @param {'fast'|'quality'|'portrait'} opts.modelId
+ * @param {'general'|'quick'|'portrait'|'fast'|'quality'} opts.modelId
  * @param {boolean} [opts.feather=true]  Suavizar bordes.
  * @param {(pct:number, phase:string)=>void} [opts.onProgress]
  * @param {AbortSignal} [opts.signal]  Cancela entre fases.
  * @returns {Promise<Blob>} PNG con transparencia.
  */
-export async function removeBackground(sourceUrl, { modelId = 'fast', feather = true, onProgress, signal } = {}) {
-  const modelCfg = BG_MODELS[modelId] || BG_MODELS.fast;
+export async function removeBackground(sourceUrl, { modelId = 'general', feather = true, onProgress, signal } = {}) {
+  const modelCfg = BG_MODELS[modelId] || BG_MODELS.general;
   const report = (pct, phase) => onProgress?.(pct, phase);
 
   report(5, 'Preparando modelo…');
@@ -482,7 +486,7 @@ export async function removeBackground(sourceUrl, { modelId = 'fast', feather = 
         await disposeModels();
         throw new Error(
           `«${modelCfg.label}» no cabe en la memoria de este dispositivo. `
-          + 'Recarga la app y prueba con «General», que es mucho más ligero.',
+          + 'Recarga la app y prueba con «Rápido», que es mucho más ligero.',
           { cause: err }
         );
 
@@ -589,11 +593,11 @@ function upscaleMask(mask, mw, mh, w, h) {
 /**
  * Precarga (warm-up) un modelo para dejarlo descargado y listo offline,
  * sin procesar ninguna imagen.
- * @param {'fast'|'quality'|'portrait'} modelId
+ * @param {'general'|'quick'|'portrait'|'fast'|'quality'} modelId
  * @param {(pct:number)=>void} [onProgress]  progreso de descarga 0..100
  */
-export async function warmupModel(modelId = 'fast', onProgress) {
-  const modelCfg = BG_MODELS[modelId] || BG_MODELS.fast;
+export async function warmupModel(modelId = 'general', onProgress) {
+  const modelCfg = BG_MODELS[modelId] || BG_MODELS.general;
   if (modelCfg.runner === 'onnx') {
     // No pasa por el pipeline: basta con crear la sesión para dejar el .onnx
     // en la caché del navegador.
