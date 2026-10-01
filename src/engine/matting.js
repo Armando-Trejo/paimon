@@ -202,11 +202,45 @@ export function decontaminate(rgba, alpha, w, h, radius = 3) {
 
 function clamp255(v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
-/** Luminancia 0..1 desde RGBA, para usarla como guía del filtro. */
+/** Luminancia 0..1 desde RGBA. */
 export function luminance(rgba, n) {
   const out = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     out[i] = (0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2]) / 255;
+  }
+  return out;
+}
+
+/**
+ * Guía para el filtro: luminancia MÁS croma.
+ *
+ * Usar solo luminancia falla justo en el caso difícil. Medido en una foto real,
+ * vestido blanco contra pared beige:
+ *
+ *   pared    L=211   rgb(214, 209, 202)   cálida
+ *   vestido  L=247   rgb(247, 247, 247)   neutro
+ *
+ * 36 niveles de luminancia —un 14%— contra una diferencia de croma enorme: la
+ * pared tiene 12 puntos de separación entre canales y el vestido cero. Con una
+ * guía de luminancia el filtro apenas ve frontera ahí, y donde la varianza es
+ * casi nula `cov/(var+eps)` degenera: deja de pegarse a bordes y se comporta
+ * como un desenfoque del alfa. Es decir, emborrona precisamente donde más falta
+ * hacía afinar.
+ *
+ * Se añade la distancia al gris (max canal − min canal), que es exactamente la
+ * señal que separa un blanco neutro de un beige. Se suma con peso en vez de
+ * usar un filtro guiado a color de tres canales porque eso exige invertir una
+ * matriz 3×3 por píxel, y aquí el canal extra ya aporta lo que falta.
+ */
+export function guideFromRgba(rgba, n) {
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    const chroma = (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
+    // La croma se amplifica: su rango útil es mucho menor que el de la
+    // luminancia y, sin peso, no movería la varianza local lo suficiente.
+    out[i] = Math.min(1, lum * 0.6 + chroma * 1.8);
   }
   return out;
 }
@@ -232,21 +266,25 @@ export function refineAlpha(rgba, rawAlpha, w, h, { refine = true, scaleFactor =
   let alpha = rawAlpha;
 
   if (refine) {
-    const guide = luminance(rgba, n);
+    const guide = guideFromRgba(rgba, n);
 
-    /* Radio del filtro guiado: tiene que cubrir al menos un píxel de máscara
-       para poder reconstruir el borde que esa máscara no resuelve. Con 4px
-       fijos, una máscara de 320² sobre una imagen de 1600 no se corregía. */
+    /* Radio del filtro: tiene que cubrir al menos un píxel de máscara para
+       poder reconstruir el borde que esa máscara no resuelve. */
     const radius = Math.max(2, Math.round(Math.max(2, scaleFactor) * 1.5));
     alpha = guidedFilter(guide, alpha, w, h, radius, 1e-4);
 
-    /* Descontaminar AQUÍ, con el alfa todavía blando y la franja ancha. */
+    /* Descontaminar con el alfa todavía blando: es cuando la franja existe. */
     decontaminate(rgba, alpha, w, h, Math.max(2, radius));
 
-    /* Y endurecer al final, con una transición proporcional al escalado: lo
-       justo para que se lea como recorte y no como degradado, sin volver a
-       colapsarla a binaria. */
-    alpha = sharpenAlpha(alpha, 0.04, 0.3);
+    /* Endurecer SOLO si la máscara tiene resolución para sostenerlo.
+       Aquí estaba el segundo fallo: con una máscara de 320² sobre una imagen
+       de 1024, cada píxel de máscara cubre tres, y dar contraste al borde no
+       revela detalle que no existe — revela la ESCALERA. El resultado se veía
+       más pixelado que sin refinar, porque el borde blando del crudo la
+       disimulaba. Por encima de 2x de escalado no se endurece nada. */
+    if (scaleFactor <= 2) {
+      alpha = sharpenAlpha(alpha, 0.04, 0.3);
+    }
   }
 
   const out = new Uint8ClampedArray(n);

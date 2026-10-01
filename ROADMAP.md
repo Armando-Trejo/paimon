@@ -845,6 +845,45 @@ borde a luminancia 26 (sujeto 20–42, fondo 239), cero píxeles blancos.
 segunda pasada la mejora donde está el sujeto, pero un pelo suelto sobre fondo
 claro sigue por debajo de lo que resolvería BiRefNet con GPU.
 
+### El refinado empeoraba el caso difícil (hecho)
+
+El usuario reportó que el resultado era «igual o algo peor». Tres pruebas
+sintéticas seguidas me dijeron que había mejorado — figuras planas de color
+sólido, que no se parecen en nada a una foto real. Solo con **la imagen
+original** se pudo ver qué pasaba. Lección: medir sobre proxies sintéticos
+valida la implementación, no el resultado.
+
+Medido en la foto real (vestido blanco, pared beige):
+
+| | Luminancia | RGB |
+|---|---|---|
+| Pared | 211 | 214, 209, 202 (cálida) |
+| Vestido | 247 | 247, 247, 247 (neutro) |
+
+**Dos fallos, los dos míos:**
+
+1. **La guía del filtro era solo luminancia.** 36 niveles de diferencia —un
+   14%— contra una separación de croma enorme: la pared tiene 12 puntos entre
+   canales y el vestido cero. Y donde la varianza local es casi nula,
+   `cov/(var+eps)` degenera: el filtro deja de pegarse a bordes y se comporta
+   como un desenfoque del alfa. Emborronaba justo donde más falta hacía afinar.
+   → La guía incorpora ahora la distancia al gris, que es exactamente lo que
+   separa un blanco neutro de un beige.
+
+2. **Endurecer una máscara de baja resolución revela la escalera, no detalle.**
+   Con 320² sobre una imagen de 1024, cada píxel de máscara cubre tres. Dar
+   contraste al borde no saca detalle que no existe: saca el escalón. El borde
+   blando del resultado sin refinar lo disimulaba mejor — por eso «se veía
+   peor». → Por encima de 2× de escalado ya no se endurece nada.
+
+Comparado sobre el mismo recorte ampliado de la foto real: el crudo deja una
+banda gris de pared pegada al brazo y el borde difuso; el refinado nuevo la
+limpia sin introducir escalera.
+
+**Lo que sigue siendo del modelo, no del refinado:** la máscara recorta parte
+del brazo de la novia. Eso es resolución nativa de U²-Netp (320²) y ningún
+post-proceso lo inventa.
+
 ### Pendiente
 
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y
