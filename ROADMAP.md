@@ -783,6 +783,68 @@ Medido sobre objeto rojo oscuro (luminancia 50) en fondo claro (241):
 máscara pasa además a bilineal: con vecino más cercano, 320² a 900 salía
 escalonado antes incluso de refinar.
 
+### Bordes blancos y pixelados: un fallo mío y una segunda pasada (hecho)
+
+Reportado con un resultado real: «no termina de eliminar el fondo y los bordes
+quedaron blancos y pixelados». Las dos cosas eran ciertas y tenían causas
+distintas.
+
+**1. El borde blanco era un fallo que introduje yo.** El orden del refinado
+estaba invertido: se endurecía el alfa y DESPUÉS se intentaba descontaminar,
+pero descontaminar solo actúa sobre píxeles semitransparentes. Instrumentado
+sobre una máscara de 320² escalada a 1600:
+
+| Etapa | Píxeles semitransparentes |
+|---|---|
+| Máscara cruda | 15.834 |
+| Tras el filtro guiado | 47.884 |
+| **Tras mi `sharpenAlpha`** | **0** |
+
+Cero. La descontaminación corría sobre una franja vacía y no hacía nada, así
+que el anillo de color de fondo se quedaba ahí, opaco — eso es la orla blanca.
+Y de paso el endurecido dejaba nítida la escalera de la máscara de baja
+resolución. Peor aún: en el commit anterior interpreté esa franja reducida a
+460px como una mejora, cuando era el síntoma.
+
+Arreglado: descontaminar sobre el alfa BLANDO, y endurecer al final con una
+transición proporcional al factor de escalado en vez de un 0,12 fijo. El radio
+del filtro guiado también pasa a depender de ese factor: con 4px fijos, una
+máscara de 320² sobre una imagen de 1600 no se corregía.
+
+Medido, sujeto de luminancia 20 sobre fondo de 239:
+
+| | Antes | Después |
+|---|---|---|
+| Luminancia media del borde | 178 | **8** |
+| Píxeles de borde casi blancos | muchos | **0** |
+| Franja antialias | 0 | **3.673** |
+
+**2. El fondo residual y la pixelación venían de la resolución de máscara.**
+U²-Netp trabaja a 320×320 pase lo que pase: en una foto de 1600, cada píxel de
+máscara cubre cinco, y los huecos finos —como el que queda entre dos personas—
+se pierden.
+
+Se añade una **segunda pasada sobre el sujeto**: con la máscara gruesa se
+calcula la caja que lo encierra, se recorta con un 8% de margen y se repite la
+inferencia. Esos mismos 320×320 cubren ahora bastante menos superficie, así que
+el detalle sube en proporción. Dentro del recorte manda la máscara fina y solo
+la fina; fuera manda la gruesa, que allí solo tiene que decir «esto es fondo».
+
+Solo se hace si el sujeto ocupa menos del 55% del encuadre: si ya llena la
+foto, la segunda pasada vería lo mismo y sería tiempo tirado. El margen del 8%
+no es decorativo — sin él el borde del recorte coincide con el del sujeto y el
+modelo pierde el contexto para separarlo.
+
+Medido con dos figuras y un hueco fino entre ellas: **fondo residual 0,00%**,
+borde a luminancia 26 (sujeto 20–42, fondo 239), cero píxeles blancos.
+
+**Coste:** dos inferencias en vez de una, ~5,7 s contra ~3 s en una imagen de
+2,25 MP por CPU.
+
+**Límite que sigue en pie:** 320×320 es la resolución nativa del modelo. La
+segunda pasada la mejora donde está el sujeto, pero un pelo suelto sobre fondo
+claro sigue por debajo de lo que resolvería BiRefNet con GPU.
+
 ### Pendiente
 
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y

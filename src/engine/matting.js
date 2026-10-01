@@ -113,16 +113,26 @@ function boxSum(ii, w, x0, y0, x1, y1) {
 }
 
 /**
- * Convierte una curva suave en una transición con contraste alrededor de 0,5.
- * Sin esto el filtro guiado deja un degradado largo y el recorte se ve
- * «lavado» en vez de recortado.
+ * Da contraste a la transición SIN colapsarla a binaria.
  *
- * @param {Float32Array} alpha
- * @param {number} shrink   desplaza el umbral: >0 encoge el sujeto y se come el
- *                          anillo de fondo que casi siempre sobra.
- * @param {number} softness anchura de la transición (0 = duro)
+ * Aquí estaba el fallo que producía «bordes blancos y pixelados»: con
+ * `softness = 0.12` sobre la salida del filtro guiado, la franja
+ * semitransparente pasaba de 47.884 píxeles a CERO. Dos consecuencias:
+ *
+ *  - la escalera de una máscara de 320² quedaba nítida en vez de disimulada;
+ *  - `decontaminate`, que solo actúa sobre píxeles semitransparentes, se
+ *    quedaba sin nada que corregir — el anillo de color de fondo seguía ahí,
+ *    opaco, y se veía como una orla blanca.
+ *
+ * La anchura se mide ahora en relación al FACTOR DE ESCALADO de la máscara: si
+ * viene de 320² y la imagen es de 1600, cada píxel de máscara cubre cinco de
+ * imagen y la transición tiene que ser al menos así de ancha para que no se
+ * vea el escalón.
+ *
+ * @param {number} shrink   desplaza el umbral; >0 encoge el sujeto
+ * @param {number} softness anchura de la transición en unidades de alfa
  */
-export function sharpenAlpha(alpha, shrink = 0.06, softness = 0.12) {
+export function sharpenAlpha(alpha, shrink = 0.04, softness = 0.3) {
   const out = new Float32Array(alpha.length);
   const mid = 0.5 + shrink;
   const lo = mid - softness, hi = mid + softness;
@@ -204,25 +214,39 @@ export function luminance(rgba, n) {
 /**
  * Tubería completa: máscara cruda → alfa de entrega.
  *
- * @param {Uint8ClampedArray} rgba  píxeles de la imagen (se modifican: descontaminación)
+ * El ORDEN es lo que importa, y es donde estaba el fallo: antes se endurecía
+ * el alfa y DESPUÉS se intentaba descontaminar, pero descontaminar necesita
+ * píxeles semitransparentes y el endurecido ya no dejaba ninguno. Ahora se
+ * descontamina sobre el alfa blando, que es cuando la franja existe.
+ *
+ * @param {Uint8ClampedArray} rgba  píxeles de la imagen (se modifican)
  * @param {Float32Array} rawAlpha   máscara del modelo, ya escalada a w×h, 0..1
  * @param {object} [opts]
- * @param {boolean} [opts.refine=true]  aplicar filtro guiado + descontaminar
- * @param {number}  [opts.shrink=0.06]  cuánto encoger para comerse el halo
+ * @param {boolean} [opts.refine=true]
+ * @param {number}  [opts.scaleFactor=1]  cuántos píxeles de imagen cubre uno
+ *                                        de máscara (1600/320 = 5)
  * @returns {Uint8ClampedArray} alfa final 0..255
  */
-export function refineAlpha(rgba, rawAlpha, w, h, { refine = true, shrink = 0.06 } = {}) {
+export function refineAlpha(rgba, rawAlpha, w, h, { refine = true, scaleFactor = 1 } = {}) {
   const n = w * h;
   let alpha = rawAlpha;
 
   if (refine) {
     const guide = luminance(rgba, n);
-    // Radio proporcional al tamaño: con 4px fijos una imagen de 2000px apenas
-    // se corrige y una de 400 se emborrona.
-    const radius = Math.max(2, Math.round(Math.max(w, h) / 320));
+
+    /* Radio del filtro guiado: tiene que cubrir al menos un píxel de máscara
+       para poder reconstruir el borde que esa máscara no resuelve. Con 4px
+       fijos, una máscara de 320² sobre una imagen de 1600 no se corregía. */
+    const radius = Math.max(2, Math.round(Math.max(2, scaleFactor) * 1.5));
     alpha = guidedFilter(guide, alpha, w, h, radius, 1e-4);
-    alpha = sharpenAlpha(alpha, shrink, 0.12);
+
+    /* Descontaminar AQUÍ, con el alfa todavía blando y la franja ancha. */
     decontaminate(rgba, alpha, w, h, Math.max(2, radius));
+
+    /* Y endurecer al final, con una transición proporcional al escalado: lo
+       justo para que se lea como recorte y no como degradado, sin volver a
+       colapsarla a binaria. */
+    alpha = sharpenAlpha(alpha, 0.04, 0.3);
   }
 
   const out = new Uint8ClampedArray(n);

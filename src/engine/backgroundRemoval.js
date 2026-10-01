@@ -224,22 +224,72 @@ async function getOrt() {
  *
  * @returns {Promise<{mask: Float32Array, size: number}>}
  */
-async function runOnnxModel(cfg, image, onProgress) {
+async function runOnnxModel(cfg, image, onProgress, signal) {
   const ort = await getOrt();
-  onProgress?.(50);
+  onProgress?.(40);
 
   let sess = _sessions.get(cfg.onnxUrl);
   if (!sess) {
     sess = await ort.InferenceSession.create(cfg.onnxUrl, { executionProviders: ['wasm'] });
     _sessions.set(cfg.onnxUrl, sess);
   }
-  onProgress?.(100);
+  onProgress?.(60);
 
   const S = cfg.inputSize;
+  const W = image.naturalWidth || image.width;
+  const H = image.naturalHeight || image.height;
+
+  // ── Pasada 1: imagen completa ────────────────────────────────────────────
+  const coarse = await infer(ort, sess, cfg, image, 0, 0, W, H, S);
+  onProgress?.(80);
+  throwIfAborted(signal);
+
+  /* ── Pasada 2: solo el sujeto ────────────────────────────────────────────
+     El modelo trabaja a 320x320 pase lo que pase, así que en una foto de 1600
+     cada píxel de máscara cubre cinco: de ahí el borde escalonado y los trozos
+     de fondo que se cuelan en los huecos finos. Recortando al sujeto y
+     repitiendo, esos mismos 320x320 cubren bastante menos superficie y el
+     detalle sube en proporción.
+
+     Solo compensa si el sujeto ocupa una parte del encuadre: si ya llena la
+     foto, la segunda pasada vería lo mismo y sería tiempo tirado. */
+  const box = boundingBox(coarse, S, S, 0.5);
+  if (!box) return { mask: coarse, size: S, w: S, h: S };
+
+  const area = ((box.x1 - box.x0) * (box.y1 - box.y0)) / (S * S);
+  if (area > 0.55) return { mask: coarse, size: S, w: S, h: S };
+
+  // Margen del 8%: sin él, el borde del recorte coincide con el del sujeto y
+  // el modelo pierde el contexto que necesita para separarlo del fondo.
+  const pad = 0.08;
+  const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
+  const cx0 = Math.max(0, (box.x0 - bw * pad) / S) * W;
+  const cy0 = Math.max(0, (box.y0 - bh * pad) / S) * H;
+  const cx1 = Math.min(1, (box.x1 + bw * pad) / S) * W;
+  const cy1 = Math.min(1, (box.y1 + bh * pad) / S) * H;
+
+  const fine = await infer(ort, sess, cfg, image, cx0, cy0, cx1 - cx0, cy1 - cy0, S);
+  throwIfAborted(signal);
+  onProgress?.(100);
+
+  /* Se devuelve la máscara fina EN COORDENADAS DE LA IMAGEN: fuera del recorte
+     manda la pasada gruesa (que ahí vale, porque es fondo), y dentro manda la
+     fina. */
+  return {
+    mask: fine,
+    size: S,
+    crop: { x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 },
+    coarse,
+    imageW: W, imageH: H,
+  };
+}
+
+/** Una inferencia sobre una región de la imagen, reescalada a SxS. */
+async function infer(ort, sess, cfg, image, sx, sy, sw, sh, S) {
   const c = document.createElement('canvas');
   c.width = S; c.height = S;
   const g = c.getContext('2d', { willReadFrequently: true });
-  g.drawImage(image, 0, 0, S, S);
+  g.drawImage(image, sx, sy, sw, sh, 0, 0, S, S);
   const d = g.getImageData(0, 0, S, S).data;
 
   const px = S * S;
@@ -247,9 +297,9 @@ async function runOnnxModel(cfg, image, onProgress) {
   const [mr, mg, mb] = cfg.mean;
   const [sr, sg, sb] = cfg.std;
   for (let i = 0; i < px; i++) {
-    data[i]           = (d[i * 4]     / 255 - mr) / sr;
-    data[i + px]      = (d[i * 4 + 1] / 255 - mg) / sg;
-    data[i + px * 2]  = (d[i * 4 + 2] / 255 - mb) / sb;
+    data[i]          = (d[i * 4]     / 255 - mr) / sr;
+    data[i + px]     = (d[i * 4 + 1] / 255 - mg) / sg;
+    data[i + px * 2] = (d[i * 4 + 2] / 255 - mb) / sb;
   }
 
   const res = await sess.run({
@@ -268,8 +318,24 @@ async function runOnnxModel(cfg, image, onProgress) {
   const span = Math.max(1e-6, max - min);
   const mask = new Float32Array(raw.length);
   for (let i = 0; i < raw.length; i++) mask[i] = (raw[i] - min) / span;
+  return mask;
+}
 
-  return { mask, size: S };
+/** Caja que encierra lo que la máscara considera sujeto. */
+function boundingBox(mask, w, h, thr = 0.5) {
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (mask[y * w + x] >= thr) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
+  }
+  if (x1 < 0) return null;
+  return { x0, y0, x1: x1 + 1, y1: y1 + 1 };
 }
 
 /** Libera todos los pipelines salvo el que se va a usar. */
@@ -326,14 +392,16 @@ export async function removeBackground(sourceUrl, { modelId = 'fast', feather = 
 
   let rawMask;   // Float32Array 0..1
   let maskW, maskH;
+  let twoPass = null;   // { mask, coarse, crop, size } si hubo segunda pasada
 
   if (modelCfg.runner === 'onnx') {
     // ── Modelo ejecutado con ONNX Runtime directo ──────────────────────────
     report(30, 'Descargando modelo (solo la primera vez)…');
     throwIfAborted(signal);
     try {
-      const { mask, size } = await runOnnxModel(modelCfg, image, (p) => report(30 + Math.round(p * 0.4)));
-      rawMask = mask; maskW = size; maskH = size;
+      const r = await runOnnxModel(modelCfg, image, (p) => report(30 + Math.round(p * 0.4)), signal);
+      rawMask = r.mask; maskW = r.size; maskH = r.size;
+      if (r.crop) twoPass = r;
     } catch (err) {
       throwIfAborted(signal);
       if (isOomError(err)) {
@@ -408,8 +476,14 @@ export async function removeBackground(sourceUrl, { modelId = 'fast', feather = 
   ctx.drawImage(image, 0, 0, W, H);
   const img = ctx.getImageData(0, 0, W, H);
 
-  const alpha = upscaleMask(rawMask, maskW, maskH, W, H);
-  const finalAlpha = refineAlpha(img.data, alpha, W, H, { refine: feather });
+  const alpha = twoPass
+    ? composeTwoPass(twoPass, W, H)
+    : upscaleMask(rawMask, maskW, maskH, W, H);
+  /* Cuántos píxeles de imagen cubre uno de máscara. De esto dependen el radio
+     del filtro guiado y la anchura de la transición: una máscara de 320² sobre
+     una foto de 1600 necesita cinco veces más margen que una de 1024². */
+  const scaleFactor = Math.max(1, Math.max(W, H) / Math.max(maskW, maskH));
+  const finalAlpha = refineAlpha(img.data, alpha, W, H, { refine: feather, scaleFactor });
   for (let i = 0; i < W * H; i++) img.data[i * 4 + 3] = finalAlpha[i];
   ctx.putImageData(img, 0, 0);
 
@@ -434,6 +508,31 @@ function loadImage(url) {
  * Importa más de lo que parece: U²-Netp devuelve 320x320 y, con vecino más
  * cercano, el borde saldría escalonado antes incluso de refinarlo.
  */
+/**
+ * Pega la máscara fina (segunda pasada, solo el sujeto) sobre la gruesa.
+ *
+ * Dentro del recorte manda la fina y solo la fina: ahí tiene varias veces más
+ * resolución, y mezclarla con la gruesa reintroduciría justo el borde blando
+ * que la segunda pasada viene a arreglar. Fuera manda la gruesa, que allí solo
+ * tiene que decir «esto es fondo» y para eso le sobra resolución.
+ */
+function composeTwoPass({ mask, coarse, crop, size }, w, h) {
+  const base = upscaleMask(coarse, size, size, w, h);
+  const x0 = Math.max(0, Math.floor(crop.x));
+  const y0 = Math.max(0, Math.floor(crop.y));
+  const x1 = Math.min(w, Math.ceil(crop.x + crop.w));
+  const y1 = Math.min(h, Math.ceil(crop.y + crop.h));
+  const cw = Math.max(1, x1 - x0), ch = Math.max(1, y1 - y0);
+  const fine = upscaleMask(mask, size, size, cw, ch);
+
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      base[y * w + x] = fine[(y - y0) * cw + (x - x0)];
+    }
+  }
+  return base;
+}
+
 function upscaleMask(mask, mw, mh, w, h) {
   if (mw === w && mh === h) return mask;
   const out = new Float32Array(w * h);
