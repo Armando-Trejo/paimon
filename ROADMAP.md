@@ -691,6 +691,48 @@ necesitan 17».
 Verificado en la máquina que reproduce el fallo: `webgpu: true`,
 `heavyWebgpu: false`, 16 búferes, y el recorte completa en 1,99 s por CPU.
 
+### `std::bad_alloc`: BiRefNet y BEN2 no corren sin GPU (hecho)
+
+Segundo fallo reportado desde el dispositivo del usuario, tras arreglar el de
+los storage buffers: `OrtRun ERROR_CODE: 6, std::bad_alloc` sobre una foto de
+boda con el modelo «Rápido».
+
+Lo investigado, en orden:
+
+1. **`disposeModels()` existía pero no lo llamaba nadie.** Cada modelo probado
+   se quedaba residente: probar «Retrato» y luego «Rápido» dejaba los dos en el
+   heap de WASM. Arreglado — ahora solo hay un modelo residente a la vez.
+2. **La imagen entraba a resolución completa.** Se comprimía solo por encima de
+   2,5 MB. Ahora se reescala SIEMPRE a 1024px: los modelos trabajan a 1024²
+   internamente, así que darles más píxeles no mejora la máscara y sí infla los
+   búferes. La máscara se aplica después sobre el original a resolución
+   completa, así que la exportación no pierde calidad.
+3. **Aun así falla.** Con página limpia, un solo modelo cargado y entrada de
+   768×1024, BiRefNet Lite sigue muriendo con `std::bad_alloc` en CPU.
+4. **No se puede bajar la resolución del modelo**: el grafo ONNX tiene las
+   dimensiones FIJAS a 1024×1024 — forzar 512 da «Got invalid dimensions for
+   input: input_image».
+5. **Degradar tras el OOM tampoco sirve**: cuando el heap de WASM se agota
+   queda inservible para el resto de la sesión, así que ni MODNet arranca
+   después. Comprobado.
+
+**Conclusión: BiRefNet Lite y BEN2 son GPU-only en la práctica.** MODNet (12 MB,
+512²) es el único del catálogo que corre sin GPU — verificado, 1,99 s.
+
+Por eso cada modelo declara ahora `cpuCapable`, y en un dispositivo sin GPU
+capaz **la lista solo ofrece los que puede ejecutar**, con el motivo escrito:
+«Rápido y Alta Calidad necesitan una GPU con 17 búferes por shader; la tuya
+admite 16». Ofrecer un modelo que va a reventar —y a dejar el heap muerto para
+el resto de la sesión— es peor que no ofrecerlo.
+
+Verificado: foto de 7,7 MP, recorte completado sin error.
+
+**Limitación de producto, no resuelta:** en una GPU de 16 búferes (Intel
+integrada y buena parte de los Android) solo queda MODNet, que es un modelo de
+*matting* de retrato — bueno con personas, flojo con objetos. Buscar un modelo
+general que corra en CPU (grafo dinámico o resolución menor) es el siguiente
+paso para el Magic Eraser.
+
 ### Pendiente
 
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y

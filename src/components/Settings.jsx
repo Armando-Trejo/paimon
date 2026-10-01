@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Sun, Moon, HardDrive, WifiOff, Trash2, Cpu, Info } from 'lucide-react';
 import { getStorageEstimate, getModelsCacheStatus, requestPersistentStorage } from '../engine/modelCache';
-import { BG_MODELS } from '../engine/backgroundRemoval';
+import { getAvailableModels } from '../engine/backgroundRemoval';
 import { detectBackend } from '../engine/device';
 import { clearRecentFiles } from '../utils/recentFiles';
 
@@ -23,16 +23,22 @@ export default function Settings({ theme, onToggleTheme }) {
   const [persistent, setPersistent] = useState(false);
   const [cleared, setCleared]       = useState(false);
 
+  const [modelCount, setModelCount] = useState(0);
+
   useEffect(() => {
-    const models = Object.values(BG_MODELS);
+    /* Solo los modelos que este dispositivo puede ejecutar: contar los que
+       nunca va a poder usar hacía que «0 / 3» pareciera algo pendiente. */
+    getAvailableModels().then((models) => {
+      setModelCount(models.length);
+      return getModelsCacheStatus(models).then(setCached);
+    }).catch(() => {});
     getStorageEstimate().then(setEstimate).catch(() => {});
-    getModelsCacheStatus(models).then(setCached).catch(() => {});
     detectBackend().then(setBackend).catch(() => {});
     requestPersistentStorage().then(setPersistent).catch(() => {});
   }, []);
 
   const readyCount = Object.values(cached).filter(Boolean).length;
-  const totalCount = Object.keys(BG_MODELS).length;
+  const totalCount = modelCount;
 
   const handleClearRecent = async () => {
     await clearRecentFiles();

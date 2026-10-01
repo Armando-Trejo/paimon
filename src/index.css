@@ -940,6 +940,17 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--c-accent
   .result-burst, .result-burst.is-leaving { animation: fade-in 0.2s both; }
 }
 
+.model-desc { font-size: 0.78rem; color: var(--c-text-2); }
+/* Por que faltan modelos en la lista. Es informacion, no un error: va en tono
+   neutro y no en rojo. */
+.model-hidden-note {
+  padding: 0.5rem 0.7rem;
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-2);
+  color: var(--c-text-3);
+  font-size: 0.72rem; line-height: 1.4;
+}
+
 /* Aviso de resultado obsoleto: el usuario ha movido un control y lo que se ve
    ya no corresponde a los ajustes. Discreto — es informacion, no un error. */
 .stale-hint {

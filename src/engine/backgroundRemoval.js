@@ -37,6 +37,10 @@ export const BG_MODELS = {
     license: 'MIT',
     dtypes: ['fp16', 'fp32'],
     sizeMB: { fp16: 109, fp32: 214 },
+    // Grafo ONNX de dimensiones FIJAS a 1024x1024: no se puede bajar la
+    // resolucion de entrada, y a ese tamaño no cabe en el heap de WASM.
+    // Comprobado: falla con std::bad_alloc incluso en pagina limpia.
+    cpuCapable: false,
   },
   portrait: {
     id: 'portrait',
@@ -49,6 +53,8 @@ export const BG_MODELS = {
     // descarga 6,3 MB en lugar de 12,4.
     dtypes: ['quantized', 'uint8', 'q4f16', 'q4', 'bnb4', 'fp16', 'fp32'],
     sizeMB: { quantized: 6.3, uint8: 6.3, q4f16: 11.3, q4: 22.1, bnb4: 22, fp16: 12.4, fp32: 24.7 },
+    // Trabaja a 512x512 y pesa 12 MB: el unico del catalogo que corre sin GPU.
+    cpuCapable: true,
   },
   quality: {
     id: 'quality',
@@ -62,8 +68,36 @@ export const BG_MODELS = {
     dtypes: ['fp16'],
     sizeMB: { fp16: 209 },
     heavy: true,
+    cpuCapable: false,
   },
 };
+
+/**
+ * Modelos que este dispositivo puede ejecutar de verdad.
+ *
+ * BiRefNet y BEN2 tienen el grafo fijado a 1024x1024 y sin GPU no caben en el
+ * heap de WASM — fallan con `std::bad_alloc`, y una vez que eso ocurre el heap
+ * queda inservible para cualquier otro modelo de la sesion. Por eso se filtran
+ * ANTES de ofrecerlos en lugar de dejar que el usuario eliga uno que va a
+ * reventar.
+ */
+export async function getAvailableModels() {
+  const backend = await detectBackend();
+  const all = Object.values(BG_MODELS);
+  if (backend.heavyWebgpu) return all;
+  return all.filter((m) => m.cpuCapable);
+}
+
+/** ¿Hay modelos ocultos por falta de GPU? Para poder explicarlo en la interfaz. */
+export async function getHiddenModelReason() {
+  const backend = await detectBackend();
+  if (backend.heavyWebgpu) return null;
+  const hidden = Object.values(BG_MODELS).filter((m) => !m.cpuCapable);
+  if (!hidden.length) return null;
+  return backend.webgpu
+    ? `${hidden.map((m) => m.label).join(' y ')} necesitan una GPU con 17 búferes por shader; la tuya admite ${backend.maxStorageBuffers}.`
+    : `${hidden.map((m) => m.label).join(' y ')} necesitan aceleración por GPU, que este dispositivo no ofrece.`;
+}
 
 /** Peso de descarga REAL (MB) del modelo con el backend de este dispositivo. */
 export async function getModelSizeMB(modelId) {
@@ -105,6 +139,7 @@ const _loaded = new Map();
  */
 const _webgpuBroken = new Set();
 
+
 /** Carga (o reutiliza) el pipeline de recorte con el backend/dtype óptimo. */
 async function loadPipeline(modelCfg, onProgress, forceDevice) {
   const backend = await detectBackend();
@@ -116,6 +151,14 @@ async function loadPipeline(modelCfg, onProgress, forceDevice) {
   const cacheKey = `${modelCfg.hfModel}::${device}::${dtype}`;
 
   if (_loaded.has(cacheKey)) return _loaded.get(cacheKey);
+
+  /* Solo un modelo residente a la vez.
+     `disposeModels()` existía pero no lo llamaba nadie, así que probar
+     «Retrato» y luego «Rápido» dejaba los dos en el heap de WASM — pesos,
+     sesión ONNX y arena de cada uno. Sin GPU todo comparte ese heap, y el
+     resultado era `std::bad_alloc` a mitad de inferencia. Volver a cargar
+     cuesta segundos; quedarse sin memoria cuesta el trabajo entero. */
+  await disposeOthers(cacheKey);
 
   const { pipeline } = await getTransformers();
   const opts = {
@@ -139,6 +182,24 @@ async function loadPipeline(modelCfg, onProgress, forceDevice) {
 
   _loaded.set(cacheKey, pipe);
   return pipe;
+}
+
+/** Libera todos los pipelines salvo el que se va a usar. */
+async function disposeOthers(keepKey) {
+  const victims = [];
+  for (const [k, p] of _loaded) {
+    if (k !== keepKey) { victims.push(p); _loaded.delete(k); }
+  }
+  await Promise.all(victims.map((p) => {
+    try { return Promise.resolve(p.dispose?.()).catch(() => {}); }
+    catch { return Promise.resolve(); }
+  }));
+}
+
+/** ¿El fallo es por memoria? Reintentar el mismo modelo no va a arreglarlo. */
+function isOomError(err) {
+  const m = String(err?.message || err);
+  return /bad_alloc|out of memory|OOM|allocation failed|ERROR_CODE: 6/i.test(m);
 }
 
 /** ¿El fallo viene de un límite del adaptador WebGPU y no de la imagen? */
@@ -242,16 +303,32 @@ export async function removeBackground(sourceUrl, { modelId = 'fast', feather = 
     out = await pipe(sourceUrl);
   } catch (err) {
     throwIfAborted(signal);
-    if (!isWebGpuLimitError(err)) throw err;
 
-    console.warn('[bg] WebGPU no puede ejecutar este modelo, repitiendo en CPU:', err?.message);
-    _webgpuBroken.add(modelCfg.hfModel);
-    report(40, 'La GPU no puede con este modelo, usando la CPU…');
+    if (isWebGpuLimitError(err) && !isOomError(err)) {
+      console.warn('[bg] WebGPU no puede ejecutar este modelo, repitiendo en CPU:', err?.message);
+      _webgpuBroken.add(modelCfg.hfModel);
+      report(40, 'La GPU no puede con este modelo, usando la CPU…');
 
-    const cpuPipe = await loadPipeline(modelCfg, onDownload, 'wasm');
-    throwIfAborted(signal);
-    report(70, 'Detectando sujeto…');
-    out = await cpuPipe(sourceUrl);
+      const cpuPipe = await loadPipeline(modelCfg, onDownload, 'wasm');
+      throwIfAborted(signal);
+      report(70, 'Detectando sujeto…');
+      out = await cpuPipe(sourceUrl);
+
+    } else if (isOomError(err)) {
+      /* Reintentar aquí no sirve de nada: cuando el heap de WASM se agota
+         queda inservible para el resto de la sesión, así que ni siquiera el
+         modelo más ligero arranca después. Lo comprobé. Lo único honesto es
+         decir qué pasó y qué hacer. */
+      await disposeModels();
+      throw new Error(
+        `«${modelCfg.label}» no cabe en la memoria de este dispositivo. `
+        + 'Recarga la app y prueba con «Retrato», que es mucho más ligero.',
+        { cause: err }
+      );
+
+    } else {
+      throw err;
+    }
   }
   const result = Array.isArray(out) ? out[0] : out;
   throwIfAborted(signal);

@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { Download, Eraser, Brush, Undo2, Redo2, Loader2, AlertTriangle, Zap, Columns2, HardDriveDownload, SlidersHorizontal, Crosshair, Maximize2 } from 'lucide-react';
 import { downloadAndSaveFile, compressImageIfNeeded } from '../utils/downloadHelper';
-import { removeBackground, BG_MODELS, getModelBadgeLabels } from '../engine/backgroundRemoval';
+import { removeBackground, BG_MODELS, getModelBadgeLabels, getAvailableModels, getHiddenModelReason } from '../engine/backgroundRemoval';
 import { isAbortError } from '../engine/abort';
 import { createClickSegmenter } from '../engine/clickSegment';
 import { useCanvasGestures } from '../utils/useCanvasGestures';
@@ -17,7 +17,7 @@ import { useHandoff } from '../workspace/useHandoff';
 const STATS_KEY = 'paimon_stats_count';
 
 // ─── Modelos (BiRefNet MIT · MODNet Apache-2.0 → uso comercial permitido) ──────
-const MODELS = Object.values(BG_MODELS);
+
 
 // ─── Límites del editor ───────────────────────────────────────────────────────
 // El retoque se hace sobre una máscara acotada, NO sobre la imagen a resolución
@@ -65,6 +65,12 @@ export default function MagicEraser() {
   const [showComparison, setShowComparison]   = useState(false);
   const [sheetOpen, setSheetOpen]             = useState(false);
   const [badgeLabels, setBadgeLabels]         = useState({});
+  /* Solo los modelos que ESTE dispositivo puede ejecutar. Ofrecer los demás
+     era invitar a un fallo seguro: sin GPU, BiRefNet y BEN2 revientan con
+     `std::bad_alloc` y dejan el heap de WASM inservible para el resto de la
+     sesión. */
+  const [models, setModels]                   = useState([]);
+  const [hiddenReason, setHiddenReason]       = useState(null);
   const [burst, setBurst]                     = useState(null);
 
   const [brushMode, setBrushMode] = useState('erase');
@@ -110,6 +116,13 @@ export default function MagicEraser() {
   // ── Pesos reales de descarga para este dispositivo ──────────────────────────
   useEffect(() => {
     getModelBadgeLabels().then(setBadgeLabels).catch(() => {});
+    getAvailableModels().then((list) => {
+      setModels(list);
+      // Si el modelo preseleccionado no está disponible aquí, se mueve al
+      // primero que sí lo esté en vez de dejar elegido uno que va a fallar.
+      setModelId((cur) => (list.some((m) => m.id === cur) ? cur : list[0]?.id || cur));
+    }).catch(() => {});
+    getHiddenModelReason().then(setHiddenReason).catch(() => {});
   }, []);
 
   // ── File handler ────────────────────────────────────────────────────────────
@@ -152,12 +165,15 @@ export default function MagicEraser() {
     setProgressPhaseText('');
 
     try {
-      // Auto-compresión previa para imágenes grandes (rendimiento en móvil).
-      let sourceUrl = previewUrl;
-      if (file.size > 2.5 * 1024 * 1024) {
-        setProgressPercent(3);
-        sourceUrl = await compressImageIfNeeded(previewUrl, 1200, 0.88);
-      }
+      /* Reescalado previo SIEMPRE, no solo para archivos grandes.
+         Los modelos de recorte trabajan a 1024² internamente: darles más
+         píxeles no mejora la máscara ni un poco, y sí infla los búferes
+         intermedios — que en CPU viven en el mismo heap de WASM que los pesos.
+         Una foto de 12 MP entraba entera y acababa en `std::bad_alloc`.
+         La máscara se aplica después sobre el original a resolución completa,
+         así que la calidad de la exportación no depende de esto. */
+      setProgressPercent(3);
+      const sourceUrl = await compressImageIfNeeded(previewUrl, 1024, 0.9);
 
       const resultBlob = await removeBackground(sourceUrl, {
         modelId,
@@ -670,15 +686,18 @@ export default function MagicEraser() {
                 label="Modelo de IA"
                 value={modelId}
                 onChange={setModelId}
-                options={MODELS.map(m => ({
+                options={models.map(m => ({
                   id: m.id,
                   label: m.label,
                   meta: badgeLabels[m.id] || m.license,
                 }))}
               />
-              <p style={{ fontSize: '0.78rem', color: 'var(--c-text-2)' }}>
-                {selectedModel?.desc}
-              </p>
+              <p className="model-desc">{selectedModel?.desc}</p>
+
+              {/* Sin esto, ver un solo modelo parece un fallo de la app. */}
+              {hiddenReason && (
+                <p className="model-hidden-note">{hiddenReason}</p>
+              )}
 
               {/* Aviso explícito antes de comprometer casi medio giga de datos */}
               {selectedModel?.heavy && (

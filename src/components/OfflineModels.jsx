@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Loader2, CheckCircle2, DownloadCloud, WifiOff } from 'lucide-react';
-import { BG_MODELS, warmupModel } from '../engine/backgroundRemoval';
+import { BG_MODELS, warmupModel, getAvailableModels } from '../engine/backgroundRemoval';
 import {
   requestPersistentStorage,
   getStorageEstimate,
@@ -11,11 +11,10 @@ import {
  * Panel compacto de estado offline de los modelos de IA.
  * Muestra qué modelos están descargados y permite prepararlos para uso sin conexión.
  */
-/* Derivado de una constante, no de props: vivia dentro del componente y se
-   recreaba en cada render, lo que obligaba a silenciar exhaustive-deps. */
-const MODELS = Object.values(BG_MODELS);
-
 export default function OfflineModels({ selectedModelId = 'fast' }) {
+  /* Solo los modelos ejecutables aqui: mostrar como «no descargado» uno que
+     este dispositivo no puede correr invita a descargar 209 MB para nada. */
+  const [models, setModels]       = useState([]);
   const [status, setStatus]       = useState({});   // { id: cached }
   const [estimate, setEstimate]   = useState(null);
   const [persistent, setPersistent] = useState(false);
@@ -23,10 +22,12 @@ export default function OfflineModels({ selectedModelId = 'fast' }) {
   const [dlPercent, setDlPercent] = useState(0);
 
   const refresh = useCallback(async () => {
+    const list = await getAvailableModels();
     const [cached, used] = await Promise.all([
-      getModelsCacheStatus(MODELS),
+      getModelsCacheStatus(list),
       getStorageEstimate(),
     ]);
+    setModels(list);
     setStatus(cached);
     setEstimate(used);
   }, []);
@@ -63,7 +64,7 @@ export default function OfflineModels({ selectedModelId = 'fast' }) {
       </label>
 
       <div className="offline-model-chips" style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', margin: '0.35rem 0' }}>
-        {MODELS.map((m) => (
+        {models.map((m) => (
           <span
             key={m.id}
             className="badge"
