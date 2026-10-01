@@ -61,10 +61,37 @@ export const BG_MODELS = {
     // Normalización ImageNet, la que declara su preprocessor_config.
     mean: [0.485, 0.456, 0.406],
     std: [0.229, 0.224, 0.225],
+    // A 320² sí compensa una segunda pasada sobre el sujeto.
+    twoPass: true,
     dtypes: ['fp32'],
     sizeMB: { fp32: 4.4 },
     /* 320x320 contra los 1024x1024 de BiRefNet: ~10x menos memoria de
        activaciones. Es el único modelo GENERAL que cabe en el heap de WASM. */
+    cpuCapable: true,
+  },
+  detail: {
+    id: 'detail',
+    label: 'Máximo detalle',
+    desc: 'ISNet a 1024² — recupera brazos, dedos y bordes finos. Más lento.',
+    badgeCls: 'badge-ai',
+    hfModel: 'xrds/isnet-general-onnx-int8',
+    license: 'MIT',
+    runner: 'onnx',
+    onnxUrl: 'https://huggingface.co/xrds/isnet-general-onnx-int8/resolve/main/onnx/model_quantized.onnx',
+    /* 1024x1024: diez veces los píxeles de máscara de U²-Netp. Es lo que
+       distingue un brazo fino recortado de uno completo.
+       Y a diferencia de BiRefNet —que también trabaja a 1024² pero con un
+       backbone transformer— ISNet es convolucional, así que sus activaciones
+       sí caben en el heap de WASM. Comprobado: 11,2 s en CPU, sin bad_alloc. */
+    inputSize: 1024,
+    // Normalización de rembg para ISNet: centrado en 0,5 sin escalar.
+    mean: [0.5, 0.5, 0.5],
+    std: [1, 1, 1],
+    /* La segunda pasada no compensa: con la máscara ya a la resolución de la
+       imagen no hay detalle que ganar, y duplicaría los 11 s. */
+    twoPass: false,
+    dtypes: ['quantized'],
+    sizeMB: { quantized: 42 },
     cpuCapable: true,
   },
   portrait: {
@@ -230,6 +257,11 @@ async function runOnnxModel(cfg, image, onProgress, signal) {
 
   let sess = _sessions.get(cfg.onnxUrl);
   if (!sess) {
+    // Una sola sesión residente, igual que con los pipelines: ISNet pesa 42 MB
+    // y sumarlo a otro modelo ya cargado es la receta del bad_alloc.
+    for (const [url, old] of _sessions) {
+      if (url !== cfg.onnxUrl) { _sessions.delete(url); try { old.release?.(); } catch { /* noop */ } }
+    }
     sess = await ort.InferenceSession.create(cfg.onnxUrl, { executionProviders: ['wasm'] });
     _sessions.set(cfg.onnxUrl, sess);
   }
@@ -253,6 +285,8 @@ async function runOnnxModel(cfg, image, onProgress, signal) {
 
      Solo compensa si el sujeto ocupa una parte del encuadre: si ya llena la
      foto, la segunda pasada vería lo mismo y sería tiempo tirado. */
+  if (cfg.twoPass === false) return { mask: coarse, size: S, w: S, h: S };
+
   const box = boundingBox(coarse, S, S, 0.5);
   if (!box) return { mask: coarse, size: S, w: S, h: S };
 

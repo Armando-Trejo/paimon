@@ -884,6 +884,42 @@ limpia sin introducir escalera.
 del brazo de la novia. Eso es resolución nativa de U²-Netp (320²) y ningún
 post-proceso lo inventa.
 
+### ISNet: el modelo de 1024² que sí cabe en CPU (hecho)
+
+El usuario priorizó el brazo cortado sobre el borde. Eso era resolución de
+máscara, así que hacía falta un modelo general de más resolución que no muriera
+con `std::bad_alloc`.
+
+Candidatos revisados por licencia y peso:
+
+| Repo | Licencia | Veredicto |
+|---|---|---|
+| `onnx-community/ISNet-ONNX` | AGPL-3.0 | vírica, descartado |
+| `BritishWerewolf/IS-Net` | Apache-2.0 | solo fp32, 170 MB |
+| `Ko033/isnet-general-use-onnx` | Apache-2.0 | fp16 84 MB — **más lento** (13,3 s) |
+| **`xrds/isnet-general-onnx-int8`** | **MIT** | **42 MB, 11,2 s** |
+
+**Por qué ISNet cabe donde BiRefNet no**, pese a trabajar los dos a 1024²:
+BiRefNet usa un backbone transformer y sus activaciones de atención no caben en
+el heap de WASM; ISNet es convolucional (bloques RSU, como U²-Net), así que su
+huella es mucho menor. Comprobado ejecutándolo, no supuesto.
+
+Contraintuitivo pero medido: el **int8 de 42 MB es más rápido que el fp16 de
+84 MB** (11,2 s contra 13,3 s) y detecta mejor el brazo fino (0,85 contra 0,79).
+
+Comparado sobre la foto real del usuario, recorte del brazo de la novia:
+
+| | U²-Netp 320² | ISNet 1024² |
+|---|---|---|
+| Tiempo | 5,4 s | 15,0 s |
+| Banda de pared pegada al brazo | sí, visible | **no** |
+| Contorno de la mano | difuso | definido |
+
+Entra como **«Máximo detalle»**, junto a «General» (rápido). Sin segunda pasada:
+con la máscara ya a la resolución de la imagen no hay detalle que ganar y
+duplicaría los 11 s. Una sola sesión ONNX residente, como con los pipelines:
+42 MB sumados a otro modelo cargado son otra vez `bad_alloc`.
+
 ### Pendiente
 
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y
