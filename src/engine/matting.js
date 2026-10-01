@@ -202,6 +202,73 @@ export function decontaminate(rgba, alpha, w, h, radius = 3) {
 
 function clamp255(v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
+/**
+ * Lleva a opaco el INTERIOR de la figura.
+ *
+ * La salida del modelo es una probabilidad, y se normaliza por min-max igual
+ * que hace rembg. Eso conserva fielmente la incertidumbre del modelo... y la
+ * convierte en transparencia. Medido sobre un recorte real, bajando por un
+ * vestido blanco contra una pared clara:
+ *
+ *     pecho 1,00 · cadera 0,96 · muslo 0,82 · rodilla 0,70 · cola 0,44
+ *
+ * Esos píxeles no están en el borde: están en mitad de una región blanca
+ * enorme. El vestido no se perdía, se desvanecía — y ninguna cantidad de
+ * refinado de bordes arregla eso, porque no es un problema de bordes.
+ *
+ * El criterio: un alfa parcial solo tiene sentido en la SILUETA (pelo, tul,
+ * movimiento). Un píxel rodeado de figura por todos lados y que el modelo ya
+ * inclina hacia «sujeto» tiene que salir opaco; su valor intermedio es duda
+ * del modelo, no translucidez de la escena.
+ *
+ * Dos salvaguardas para no rellenar agujeros de verdad —el hueco entre el
+ * brazo y el cuerpo, el aire entre dos dedos—:
+ *
+ *  1. Por VALOR: por debajo de `mid` no se toca nada. Un hueco real está cerca
+ *     de cero, no en 0,5.
+ *  2. Por ESPACIO: `solid` vale 0 cuando la ventana ve fondo y solo llega a 1
+ *     bien adentro. Un hueco crea su propia silueta, así que apaga el efecto a
+ *     su alrededor. Como la mezcla es gradual, tampoco deja costura.
+ *
+ * Contrapartida asumida: un velo o una tela semitransparente GRANDE y uniforme
+ * saldrá más opaca de lo que es. Se acepta porque un vestido fantasma arruina
+ * el recorte y un velo algo denso no.
+ *
+ * @param {Float32Array} alpha  0..1
+ * @param {number} [radius]     radio de la ventana que decide «interior»
+ */
+export function solidifyInterior(alpha, w, h, radius, { low = 0.08, mid = 0.25 } = {}) {
+  const n = w * h;
+  /* El radio tiene que superar el ancho de la franja blanda para que la
+     silueta quede fuera, y quedarse corto frente a las partes finas de la
+     figura: con un radio enorme, un brazo nunca contaría como interior. */
+  const R = radius ?? Math.min(20, Math.max(8, Math.round(Math.min(w, h) / 80)));
+
+  const support = new Float32Array(n);
+  for (let i = 0; i < n; i++) support[i] = alpha[i] > low ? 1 : 0;
+  const ii = makeIntegral(support, w, h);
+
+  const out = new Float32Array(n);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - R), y1 = Math.min(h - 1, y + R);
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const a = alpha[i];
+      if (a <= mid) { out[i] = a; continue; }
+
+      const x0 = Math.max(0, x - R), x1 = Math.min(w - 1, x + R);
+      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+      const inside = boxSum(ii, w, x0, y0, x1, y1) / area;
+
+      // 0 mientras la ventana vea algo de fondo; 1 solo bien adentro.
+      const t = (inside - 0.92) / 0.08;
+      const solid = t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t);
+      out[i] = a + solid * (1 - a);
+    }
+  }
+  return out;
+}
+
 /** Luminancia 0..1 desde RGBA. */
 export function luminance(rgba, n) {
   const out = new Float32Array(n);
@@ -265,15 +332,26 @@ export function refineAlpha(rgba, rawAlpha, w, h, { refine = true, scaleFactor =
   const n = w * h;
   let alpha = rawAlpha;
 
+  /* Radio del filtro: tiene que cubrir al menos un píxel de máscara para
+     poder reconstruir el borde que esa máscara no resuelve. */
+  const radius = Math.max(2, Math.round(Math.max(2, scaleFactor) * 1.5));
+
   if (refine) {
-    const guide = guideFromRgba(rgba, n);
+    alpha = guidedFilter(guideFromRgba(rgba, n), alpha, w, h, radius, 1e-4);
+  }
 
-    /* Radio del filtro: tiene que cubrir al menos un píxel de máscara para
-       poder reconstruir el borde que esa máscara no resuelve. */
-    const radius = Math.max(2, Math.round(Math.max(2, scaleFactor) * 1.5));
-    alpha = guidedFilter(guide, alpha, w, h, radius, 1e-4);
+  /* El interior sólido NO es un tratamiento de bordes, así que no depende de
+     la casilla «suavizar bordes»: que el modelo dude de una zona no la vuelve
+     translúcida, se desactive lo que se desactive. */
+  alpha = solidifyInterior(alpha, w, h);
 
-    /* Descontaminar con el alfa todavía blando: es cuando la franja existe. */
+  if (refine) {
+    /* Descontaminar DESPUÉS de solidificar, y aquí hay un segundo fallo que se
+       arregla con el orden: `decontaminate` trabaja sobre todo píxel con alfa
+       entre 0,02 y 0,98, así que con el vestido a 0,44 entraba el interior
+       entero. Allí estimaba el «fondo» desde una ventana que es toda vestido y
+       se lo restaba al propio vestido: lo agrisaba aún más. Con el interior ya
+       opaco, solo le queda la franja de silueta, que es para lo que está. */
     decontaminate(rgba, alpha, w, h, Math.max(2, radius));
 
     /* Endurecer SOLO si la máscara tiene resolución para sostenerlo.

@@ -1044,6 +1044,68 @@ U²-Netp pasó a llamarse «Rápido» — etiqueta que ya llevaba BiRefNet Lite.
 equipo sin GPU eso ponía «Rápido necesita una GPU» justo debajo de un chip
 «Rápido» disponible. BiRefNet Lite pasa a «Equilibrado».
 
+### El vestido no se perdía: se desvanecía
+
+Petición: «sigue mal logrando el resultado en áreas que se confunden con el
+fondo», con el recorte de la foto de boda.
+
+El recorte venía aplanado sobre el damero, sin canal alfa, así que el alfa se
+reconstruyó desde la ecuación de composición `C = a·F + (1−a)·B`, tomando `B`
+del damero puro y `F` de la parte del vestido que sí está opaca. Bajando por el
+vestido:
+
+| zona | alfa |
+|---|---|
+| pecho / cintura | 1,00 |
+| cadera | 0,96 |
+| muslo | 0,82 |
+| rodilla | 0,70 |
+| pantorrilla | **0,46** |
+| cola | **0,44** |
+
+Control: fondo puro → 0,00. (En el traje negro el método no vale, porque allí
+`F ≈ B` y la ecuación se indetermina.)
+
+**No era un problema de bordes.** Esos píxeles están en mitad de una región
+blanca enorme, a decenas de píxeles de la silueta. Un primer intento de medirlo
+—correlacionar el damero localmente— daba 0,54 en el traje del novio, que es
+obviamente opaco: el estimador se ahogaba en la textura del sujeto. Los
+promedios de RGB sobre regiones grandes sí aguantan, porque la textura se
+promedia y el vestido es casi uniforme.
+
+La causa está en la normalización min-max de la salida del modelo (la misma que
+hace rembg): conserva fielmente la incertidumbre del modelo y la convierte en
+transparencia. Si el traje negro puntúa 0,99 y la cola del vestido 0,45, la cola
+sale medio transparente.
+
+**`solidifyInterior()`** en `matting.js`: un alfa parcial solo tiene sentido en
+la SILUETA. Un píxel rodeado de figura por todos lados, que el modelo ya inclina
+hacia «sujeto», sale opaco. Dos salvaguardas para no rellenar agujeros reales
+—el hueco entre el brazo y el cuerpo—: por valor (por debajo de 0,25 no se toca
+nada; un agujero real está cerca de cero) y por espacio (el efecto se apaga
+donde la ventana ve fondo, y como la mezcla es gradual no deja costura).
+
+Y de paso el ORDEN arregla un segundo fallo: `decontaminate()` trabaja sobre
+todo píxel con alfa entre 0,02 y 0,98, así que con el vestido a 0,44 le entraba
+el interior entero. Allí estimaba el «fondo» desde una ventana que es todo
+vestido y se lo restaba al propio vestido — lo agrisaba más. Solidificar antes
+le deja solo la franja de silueta, que es para lo que está.
+
+Comprobado sobre la forma exacta del fallo medido (400×500 y 820×1024):
+
+```
+cola    0,52 -> 1,00      AGUJERO brazo-cuerpo  0,02 -> 0,02
+muslo   0,78 -> 1,00      borde: perfil idéntico antes y después
+```
+
+**Lo que NO se pudo comprobar.** El fallo no se reprodujo sintéticamente: una
+figura dibujada que se funde con la pared hacia abajo la resuelve ISNet
+perfectamente, con y sin el cambio (alfa 1,00 en todas las bandas en los dos
+casos). Lo que sí demuestra esa prueba es que **no hay regresión**: mismo
+resultado píxel a píxel en un caso que ya salía bien (211.657 → 211.636 opacos,
+3.025 → 3.059 semitransparentes), sin agujeros rellenados ni bordes endurecidos.
+La confirmación tiene que venir de la foto real.
+
 ### Pendiente
 
 - **La descontaminación de color no llega al archivo exportado.** `refineAlpha`
