@@ -22,6 +22,7 @@
 import { detectBackend, pickDtype } from './device';
 import { getTransformers, downloadProgress } from './transformers';
 import { throwIfAborted } from './abort';
+import { refineAlpha } from './matting';
 
 // Catálogo de modelos de recorte.
 //
@@ -41,6 +42,30 @@ export const BG_MODELS = {
     // resolucion de entrada, y a ese tamaño no cabe en el heap de WASM.
     // Comprobado: falla con std::bad_alloc incluso en pagina limpia.
     cpuCapable: false,
+  },
+  general: {
+    id: 'general',
+    label: 'General',
+    desc: 'U²-Netp — objetos, productos y personas, sin GPU',
+    badgeCls: 'badge-fast',
+    hfModel: 'BritishWerewolf/U-2-Netp',
+    license: 'Apache-2.0',
+    /* No va por el pipeline de Transformers.js: la arquitectura `u2net` no
+       está registrada («Unsupported model type») y su procesador tampoco
+       («Unknown image_processor_type: U2NetImageProcessor»). Se ejecuta con
+       ONNX Runtime directo, con el preprocesado escrito a mano — está todo
+       documentado en el config del repo. */
+    runner: 'onnx',
+    onnxUrl: 'https://huggingface.co/BritishWerewolf/U-2-Netp/resolve/main/onnx/model.onnx',
+    inputSize: 320,
+    // Normalización ImageNet, la que declara su preprocessor_config.
+    mean: [0.485, 0.456, 0.406],
+    std: [0.229, 0.224, 0.225],
+    dtypes: ['fp32'],
+    sizeMB: { fp32: 4.4 },
+    /* 320x320 contra los 1024x1024 de BiRefNet: ~10x menos memoria de
+       activaciones. Es el único modelo GENERAL que cabe en el heap de WASM. */
+    cpuCapable: true,
   },
   portrait: {
     id: 'portrait',
@@ -184,6 +209,69 @@ async function loadPipeline(modelCfg, onProgress, forceDevice) {
   return pipe;
 }
 
+/* Sesiones ONNX crudas: { url: InferenceSession } */
+const _sessions = new Map();
+
+/** Carga el runtime ONNX. `getTransformers` ya deja los wasmPaths locales. */
+async function getOrt() {
+  await getTransformers();
+  return import('onnxruntime-web-dist/ort.all.bundle.min.mjs');
+}
+
+/**
+ * Ejecuta un modelo que NO pasa por el pipeline de Transformers.js y devuelve
+ * la máscara cruda a la resolución interna del modelo.
+ *
+ * @returns {Promise<{mask: Float32Array, size: number}>}
+ */
+async function runOnnxModel(cfg, image, onProgress) {
+  const ort = await getOrt();
+  onProgress?.(50);
+
+  let sess = _sessions.get(cfg.onnxUrl);
+  if (!sess) {
+    sess = await ort.InferenceSession.create(cfg.onnxUrl, { executionProviders: ['wasm'] });
+    _sessions.set(cfg.onnxUrl, sess);
+  }
+  onProgress?.(100);
+
+  const S = cfg.inputSize;
+  const c = document.createElement('canvas');
+  c.width = S; c.height = S;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(image, 0, 0, S, S);
+  const d = g.getImageData(0, 0, S, S).data;
+
+  const px = S * S;
+  const data = new Float32Array(3 * px);
+  const [mr, mg, mb] = cfg.mean;
+  const [sr, sg, sb] = cfg.std;
+  for (let i = 0; i < px; i++) {
+    data[i]           = (d[i * 4]     / 255 - mr) / sr;
+    data[i + px]      = (d[i * 4 + 1] / 255 - mg) / sg;
+    data[i + px * 2]  = (d[i * 4 + 2] / 255 - mb) / sb;
+  }
+
+  const res = await sess.run({
+    [sess.inputNames[0]]: new ort.Tensor('float32', data, [1, 3, S, S]),
+  });
+  /* U²-Net emite SIETE salidas: la fusionada y seis de supervisión profunda.
+     La primera es la buena; las otras son etapas intermedias peores. */
+  const raw = res[sess.outputNames[0]].data;
+
+  // Normalizar a 0..1: la salida no viene acotada.
+  let min = Infinity, max = -Infinity;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] < min) min = raw[i];
+    if (raw[i] > max) max = raw[i];
+  }
+  const span = Math.max(1e-6, max - min);
+  const mask = new Float32Array(raw.length);
+  for (let i = 0; i < raw.length; i++) mask[i] = (raw[i] - min) / span;
+
+  return { mask, size: S };
+}
+
 /** Libera todos los pipelines salvo el que se va a usar. */
 async function disposeOthers(keepKey) {
   const victims = [];
@@ -209,60 +297,6 @@ function isWebGpuLimitError(err) {
 }
 
 /**
- * Convierte el RGBA del pipeline en un canvas, opcionalmente suavizando el
- * borde del alfa (transición pro en lugar de recorte con tijera).
- *
- * El pipeline ya entrega la imagen compuesta con alfa, así que aquí solo se
- * reemplaza ese alfa por una versión difuminada; el color no se toca.
- */
-function toCanvas(rgba, width, height, feather) {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-
-  const data = rgba instanceof Uint8ClampedArray ? rgba : new Uint8ClampedArray(rgba);
-  const imgData = new ImageData(data, width, height);
-
-  if (!feather) {
-    ctx.putImageData(imgData, 0, 0);
-    return canvas;
-  }
-
-  // Alfa → escala de grises en un canvas aparte, blur, y de vuelta al alfa.
-  const mCanvas = document.createElement('canvas');
-  mCanvas.width = width;
-  mCanvas.height = height;
-  const mCtx = mCanvas.getContext('2d', { willReadFrequently: true });
-  const mData = mCtx.createImageData(width, height);
-  for (let p = 0; p < width * height; p++) {
-    const v = data[p * 4 + 3];
-    mData.data[p * 4] = v;
-    mData.data[p * 4 + 1] = v;
-    mData.data[p * 4 + 2] = v;
-    mData.data[p * 4 + 3] = 255;
-  }
-  mCtx.putImageData(mData, 0, 0);
-
-  const bCanvas = document.createElement('canvas');
-  bCanvas.width = width;
-  bCanvas.height = height;
-  const bCtx = bCanvas.getContext('2d', { willReadFrequently: true });
-  // Radio proporcional al tamaño: el feather se percibe igual en cualquier
-  // resolución, en lugar de desaparecer en imágenes grandes.
-  const radius = Math.max(0.6, Math.min(2, Math.round(Math.max(width, height) / 900)));
-  bCtx.filter = `blur(${radius}px)`;
-  bCtx.drawImage(mCanvas, 0, 0);
-  const blurred = bCtx.getImageData(0, 0, width, height).data;
-
-  for (let p = 0; p < width * height; p++) {
-    imgData.data[p * 4 + 3] = blurred[p * 4];
-  }
-  ctx.putImageData(imgData, 0, 0);
-  return canvas;
-}
-
-/**
  * Elimina el fondo de una imagen.
  * @param {string} sourceUrl  URL (blob/data) de la imagen ya cargada/comprimida.
  * @param {object} opts
@@ -284,61 +318,139 @@ export async function removeBackground(sourceUrl, { modelId = 'fast', feather = 
     report(5 + Math.round(dl * 0.55), 'Descargando modelo (solo la primera vez)…');
   };
 
-  const pipe = await loadPipeline(modelCfg, onDownload);
+  // La imagen a resolución de trabajo: el alfa se calcula aquí y el usuario lo
+  // aplica después sobre su original a resolución completa.
+  const image = await loadImage(sourceUrl);
+  const W = image.naturalWidth || image.width;
+  const H = image.naturalHeight || image.height;
 
-  report(70, 'Detectando sujeto…');
-  throwIfAborted(signal);
+  let rawMask;   // Float32Array 0..1
+  let maskW, maskH;
 
-  // El pipeline devuelve un RawImage RGBA del tamaño del original, con el
-  // fondo ya a alfa 0.
-  //
-  // El fallback a WASM estaba SOLO alrededor de la carga del modelo, y los
-  // límites de WebGPU no se comprueban hasta que se compilan los shaders — es
-  // decir, en la primera inferencia. Un adaptador con 16 storage buffers
-  // cargaba el modelo y después moría con «Too many storage buffers in shader.
-  // Current: 17, Max is 16», sin red debajo. Ahora el reintento envuelve la
-  // ejecución, que es donde el fallo ocurre de verdad.
-  let out;
-  try {
-    out = await pipe(sourceUrl);
-  } catch (err) {
+  if (modelCfg.runner === 'onnx') {
+    // ── Modelo ejecutado con ONNX Runtime directo ──────────────────────────
+    report(30, 'Descargando modelo (solo la primera vez)…');
     throwIfAborted(signal);
-
-    if (isWebGpuLimitError(err) && !isOomError(err)) {
-      console.warn('[bg] WebGPU no puede ejecutar este modelo, repitiendo en CPU:', err?.message);
-      _webgpuBroken.add(modelCfg.hfModel);
-      report(40, 'La GPU no puede con este modelo, usando la CPU…');
-
-      const cpuPipe = await loadPipeline(modelCfg, onDownload, 'wasm');
+    try {
+      const { mask, size } = await runOnnxModel(modelCfg, image, (p) => report(30 + Math.round(p * 0.4)));
+      rawMask = mask; maskW = size; maskH = size;
+    } catch (err) {
       throwIfAborted(signal);
-      report(70, 'Detectando sujeto…');
-      out = await cpuPipe(sourceUrl);
-
-    } else if (isOomError(err)) {
-      /* Reintentar aquí no sirve de nada: cuando el heap de WASM se agota
-         queda inservible para el resto de la sesión, así que ni siquiera el
-         modelo más ligero arranca después. Lo comprobé. Lo único honesto es
-         decir qué pasó y qué hacer. */
-      await disposeModels();
-      throw new Error(
-        `«${modelCfg.label}» no cabe en la memoria de este dispositivo. `
-        + 'Recarga la app y prueba con «Retrato», que es mucho más ligero.',
-        { cause: err }
-      );
-
-    } else {
+      if (isOomError(err)) {
+        await disposeModels();
+        throw new Error(
+          `«${modelCfg.label}» no cabe en la memoria de este dispositivo.`,
+          { cause: err }
+        );
+      }
       throw err;
     }
+    report(75, 'Refinando bordes…');
+
+  } else {
+    // ── Modelo vía pipeline de Transformers.js ────────────────────────────
+    const pipe = await loadPipeline(modelCfg, onDownload);
+    report(70, 'Detectando sujeto…');
+    throwIfAborted(signal);
+
+    /* El fallback a WASM envolvía SOLO la carga del modelo, y los límites de
+       WebGPU no se comprueban hasta que se compilan los shaders — es decir, en
+       la primera inferencia. Un adaptador con 16 storage buffers cargaba el
+       modelo y moría luego con «Too many storage buffers in shader». Ahora el
+       reintento envuelve la ejecución, que es donde falla de verdad. */
+    let out;
+    try {
+      out = await pipe(sourceUrl);
+    } catch (err) {
+      throwIfAborted(signal);
+
+      if (isWebGpuLimitError(err) && !isOomError(err)) {
+        console.warn('[bg] WebGPU no puede ejecutar este modelo, repitiendo en CPU:', err?.message);
+        _webgpuBroken.add(modelCfg.hfModel);
+        report(40, 'La GPU no puede con este modelo, usando la CPU…');
+        const cpuPipe = await loadPipeline(modelCfg, onDownload, 'wasm');
+        throwIfAborted(signal);
+        report(70, 'Detectando sujeto…');
+        out = await cpuPipe(sourceUrl);
+
+      } else if (isOomError(err)) {
+        /* Reintentar no sirve: cuando el heap de WASM se agota queda
+           inservible para el resto de la sesión, así que ni el modelo más
+           ligero arranca después. Lo único honesto es decir qué pasó. */
+        await disposeModels();
+        throw new Error(
+          `«${modelCfg.label}» no cabe en la memoria de este dispositivo. `
+          + 'Recarga la app y prueba con «General», que es mucho más ligero.',
+          { cause: err }
+        );
+
+      } else {
+        throw err;
+      }
+    }
+
+    // El pipeline entrega RGBA ya compuesto; la máscara es su canal alfa.
+    const result = Array.isArray(out) ? out[0] : out;
+    maskW = result.width; maskH = result.height;
+    rawMask = new Float32Array(maskW * maskH);
+    for (let i = 0; i < rawMask.length; i++) rawMask[i] = result.data[i * 4 + 3] / 255;
+    report(80, 'Refinando bordes…');
   }
-  const result = Array.isArray(out) ? out[0] : out;
+
   throwIfAborted(signal);
 
-  report(90, feather ? 'Refinando bordes…' : 'Componiendo resultado…');
-  const canvas = toCanvas(result.data, result.width, result.height, feather);
+  /* De aquí en adelante TODOS los modelos comparten camino: la máscara se
+     escala a la imagen, se refina y se compone. Antes cada uno hacía lo suyo y
+     el post-proceso solo se aplicaba al alfa del pipeline. */
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(image, 0, 0, W, H);
+  const img = ctx.getImageData(0, 0, W, H);
+
+  const alpha = upscaleMask(rawMask, maskW, maskH, W, H);
+  const finalAlpha = refineAlpha(img.data, alpha, W, H, { refine: feather });
+  for (let i = 0; i < W * H; i++) img.data[i * 4 + 3] = finalAlpha[i];
+  ctx.putImageData(img, 0, 0);
 
   const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
   report(100, 'Listo');
   return blob;
+}
+
+function loadImage(url) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => res(img);
+    img.onerror = () => rej(new Error('La imagen no se pudo leer.'));
+    img.src = url;
+  });
+}
+
+/**
+ * Escala la máscara al tamaño de la imagen con interpolación bilineal.
+ *
+ * Importa más de lo que parece: U²-Netp devuelve 320x320 y, con vecino más
+ * cercano, el borde saldría escalonado antes incluso de refinarlo.
+ */
+function upscaleMask(mask, mw, mh, w, h) {
+  if (mw === w && mh === h) return mask;
+  const out = new Float32Array(w * h);
+  const sx = (mw - 1) / Math.max(1, w - 1);
+  const sy = (mh - 1) / Math.max(1, h - 1);
+  for (let y = 0; y < h; y++) {
+    const fy = y * sy;
+    const y0 = Math.floor(fy), y1 = Math.min(mh - 1, y0 + 1), ty = fy - y0;
+    for (let x = 0; x < w; x++) {
+      const fx = x * sx;
+      const x0 = Math.floor(fx), x1 = Math.min(mw - 1, x0 + 1), tx = fx - x0;
+      const a = mask[y0 * mw + x0], b = mask[y0 * mw + x1];
+      const c = mask[y1 * mw + x0], d = mask[y1 * mw + x1];
+      out[y * w + x] = (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
+    }
+  }
+  return out;
 }
 
 /**
@@ -349,6 +461,18 @@ export async function removeBackground(sourceUrl, { modelId = 'fast', feather = 
  */
 export async function warmupModel(modelId = 'fast', onProgress) {
   const modelCfg = BG_MODELS[modelId] || BG_MODELS.fast;
+  if (modelCfg.runner === 'onnx') {
+    // No pasa por el pipeline: basta con crear la sesión para dejar el .onnx
+    // en la caché del navegador.
+    const ort = await getOrt();
+    if (!_sessions.has(modelCfg.onnxUrl)) {
+      onProgress?.(50);
+      _sessions.set(modelCfg.onnxUrl,
+        await ort.InferenceSession.create(modelCfg.onnxUrl, { executionProviders: ['wasm'] }));
+    }
+    onProgress?.(100);
+    return true;
+  }
   await loadPipeline(modelCfg, (dl) => onProgress?.(dl));
   return true;
 }
@@ -359,6 +483,9 @@ export async function warmupModel(modelId = 'fast', onProgress) {
  * vivos y en móvil eso acaba en OOM.
  */
 export async function disposeModels() {
+  const sessions = [..._sessions.values()];
+  _sessions.clear();
+  await Promise.all(sessions.map((x) => Promise.resolve(x.release?.()).catch(() => {})));
   const pipes = [..._loaded.values()];
   _loaded.clear();
   await Promise.all(pipes.map((p) => p.dispose?.().catch?.(() => {})));

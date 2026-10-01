@@ -733,6 +733,56 @@ integrada y buena parte de los Android) solo queda MODNet, que es un modelo de
 general que corra en CPU (grafo dinámico o resolución menor) es el siguiente
 paso para el Magic Eraser.
 
+### Modelo general sin GPU y bordes de entrega (hecho)
+
+Dos peticiones que se refuerzan: un modelo general que corra sin GPU, y que el
+primer resultado ya valga como entregable.
+
+**U²-Netp: el modelo general que faltaba.** Revisados contra la API de HF:
+
+| Candidato | Veredicto |
+|---|---|
+| `onnx-community/ISNet-ONNX` | **AGPL-3.0** — vírica, descartado |
+| `imgly/isnet-general-onnx` | MIT pero 1024², mismo problema de memoria |
+| `BritishWerewolf/U-2-Net` | Apache-2.0, 168 MB — demasiado |
+| **`BritishWerewolf/U-2-Netp`** | **Apache-2.0, 4,4 MB, 320²** |
+
+320×320 contra los 1024² de BiRefNet son ~10× menos memoria de activaciones:
+es el único modelo GENERAL que cabe en el heap de WASM. Verificado con un
+objeto no humano (una taza): carga 3,8 s, inferencia 1,57 s, máscara con rango
+completo.
+
+Transformers.js no puede ejecutarlo —«Unsupported model type u2net» y «Unknown
+image_processor_type: U2NetImageProcessor»— así que va por **ONNX Runtime
+directo**, con el preprocesado escrito a mano a partir de lo que declara su
+propio config. De sus siete salidas se usa la primera; las otras seis son
+supervisión profunda, etapas intermedias peores.
+
+**Bordes: tres problemas, tres pasos** (`matting.js`), aplicados ahora a TODOS
+los modelos y no solo al alfa del pipeline:
+
+1. **Filtro guiado** (He et al., con imágenes integrales: el coste no depende
+   del radio). Reajusta el alfa usando la luminancia de la imagen como guía,
+   así la transición se pega a los bordes reales. Es lo que salva una máscara
+   de 320² escalada a 900.
+2. **Encoger y endurecer**: la máscara sobra un píxel o dos, y ese anillo lleva
+   color del fondo.
+3. **Descontaminar el color**: un píxel semitransparente es `C = a·F + (1-a)·B`.
+   Conocidos C y a, se despeja F estimando B con el fondo cercano. Sin esto,
+   recortar sobre fondo blanco y pegar sobre fondo oscuro deja una orla clara
+   que delata el recorte.
+
+Medido sobre objeto rojo oscuro (luminancia 50) en fondo claro (241):
+
+| | Sin refinado | Con refinado |
+|---|---|---|
+| Píxeles de borde difuso | 9.853 | **460** |
+| Luminancia media del borde | 178 | **82** |
+
+178 significa que el borde era casi todo color de fondo. El escalado de la
+máscara pasa además a bilineal: con vecino más cercano, 320² a 900 salía
+escalonado antes incluso de refinar.
+
 ### Pendiente
 
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y
