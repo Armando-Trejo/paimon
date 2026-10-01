@@ -31,6 +31,16 @@ export const SAM_MODEL = {
 };
 
 let _cached = null;   // { model, processor, key }
+/* Que SlimSAM cargue en WebGPU no garantiza que corra: los límites del
+   adaptador solo se comprueban al compilar los shaders, o sea en la primera
+   inferencia. Si revienta ahí, se recuerda para no volver a intentarlo. */
+let _webgpuBroken = false;
+
+/** ¿El fallo viene de un límite del adaptador WebGPU y no de la entrada? */
+function isWebGpuLimitError(err) {
+  const m = String(err?.message || err);
+  return /webgpu|storage buffers|shader|OrtRun|adapter|device lost/i.test(m);
+}
 
 /** Peso de descarga real (MB) en este dispositivo. */
 export async function getSamSizeMB() {
@@ -38,29 +48,34 @@ export async function getSamSizeMB() {
   return SAM_MODEL.sizeMB[pickDtype(backend, SAM_MODEL)] ?? SAM_MODEL.sizeMB.quantized;
 }
 
-async function loadSam(onProgress) {
+async function loadSam(onProgress, forceDevice) {
   const backend = await detectBackend();
   const dtype = pickDtype(backend, SAM_MODEL);
-  const key = `${backend.device}::${dtype}`;
+  /* Mismo prechequeo que en el recorte: SlimSAM compila los mismos shaders. */
+  const device = forceDevice || (_webgpuBroken || !backend.heavyWebgpu ? 'wasm' : 'webgpu');
+  const key = `${device}::${dtype}`;
   if (_cached?.key === key) return _cached;
 
   const { SamModel, AutoProcessor } = await getTransformers();
   const opts = {
-    device: backend.device,
+    device,
     dtype,
     progress_callback: downloadProgress(onProgress),
   };
 
   let model;
+  let used = device;
   try {
     model = await SamModel.from_pretrained(SAM_MODEL.hfModel, opts);
   } catch (err) {
-    console.warn(`[sam] ${backend.device}/${dtype} falló, usando wasm:`, err?.message);
+    console.warn(`[sam] ${device}/${dtype} no carga, usando wasm:`, err?.message);
+    _webgpuBroken = true;
+    used = 'wasm';
     model = await SamModel.from_pretrained(SAM_MODEL.hfModel, { ...opts, device: 'wasm' });
   }
   const processor = await AutoProcessor.from_pretrained(SAM_MODEL.hfModel);
 
-  _cached = { model, processor, key };
+  _cached = { model, processor, key: `${used}::${dtype}` };
   return _cached;
 }
 
@@ -81,7 +96,7 @@ export async function createClickSegmenter(sourceUrl, { onProgress } = {}) {
   const report = (pct, phase) => onProgress?.(pct, phase);
 
   report(5, 'Preparando selección por toque…');
-  const { model, processor } = await loadSam((dl) =>
+  let { model, processor } = await loadSam((dl) =>
     report(5 + Math.round(dl * 0.6), 'Descargando modelo de selección…')
   );
 
@@ -89,8 +104,25 @@ export async function createClickSegmenter(sourceUrl, { onProgress } = {}) {
   const image = await RawImage.fromURL(sourceUrl);
 
   report(72, 'Analizando la imagen…');
-  const inputs = await processor(image);
-  const embeddings = await model.get_image_embeddings(inputs);
+  let inputs = await processor(image);
+  let embeddings;
+  try {
+    embeddings = await model.get_image_embeddings(inputs);
+  } catch (err) {
+    if (!isWebGpuLimitError(err)) throw err;
+    /* Igual que en el recorte: los límites de WebGPU no saltan al cargar el
+       modelo sino al compilar los shaders, o sea aquí. El reintento tiene que
+       envolver la EJECUCIÓN, no la carga. */
+    console.warn('[sam] WebGPU no puede ejecutar el encoder, usando CPU:', err?.message);
+    _webgpuBroken = true;
+    report(40, 'La GPU no puede con este modelo, usando la CPU…');
+    const cpu = await loadSam(onProgress, 'wasm');
+    model = cpu.model;
+    processor = cpu.processor;
+    inputs = await processor(image);
+    report(72, 'Analizando la imagen…');
+    embeddings = await model.get_image_embeddings(inputs);
+  }
 
   // El procesador redimensiona a la entrada del modelo (1024²); los puntos hay
   // que llevarlos a ESA escala, no a la de la imagen original.

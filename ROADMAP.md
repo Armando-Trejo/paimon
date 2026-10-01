@@ -657,6 +657,40 @@ El acento a superficie completa sigue reservado al momento de resultado. En el
 resto se usa para el DATO, no para el contenedor — si el color pleno estuviera
 en todas partes dejaría de señalar nada.
 
+### WebGPU: el recorte fallaba en GPUs con 16 búferes (hecho)
+
+Reportado desde el dispositivo del usuario al eliminar un fondo:
+
+```
+failed to call OrtRun() ... shader_helper.cc:293
+Too many storage buffers in shader. Current: 17, Max is 16
+```
+
+Los modelos de segmentación (BiRefNet, BEN2, MODNet, SlimSAM) compilan shaders
+que necesitan 17 storage buffers. **16 es el MÍNIMO que exige la especificación
+WebGPU**, así que muchísimos dispositivos reportan exactamente 16: toda Intel
+integrada —la máquina de desarrollo incluida, que reproduce el fallo— y buena
+parte de los Android. No es un caso raro.
+
+**Lo que lo hacía incurable:** el fallback de WebGPU a WASM envolvía SOLO la
+carga del modelo, y los límites del adaptador no se comprueban hasta que se
+compilan los shaders, es decir en la primera inferencia. El modelo cargaba
+tan tranquilo y reventaba al ejecutarse, fuera del try/catch. Es el mismo hueco
+que ya había detectado con Swin2SR y que no llegué a cerrar aquí.
+
+**Arreglo:** prechequeo en `device.js`. Se lee
+`adapter.limits.maxStorageBuffersPerShaderStage` al detectar capacidades y se
+expone `heavyWebgpu`; por debajo de 17 los motores van directos a CPU. Así no
+se descargan 109 MB a la GPU para tirarlos.
+
+Se mantiene además un reintento alrededor de la EJECUCIÓN (no solo de la carga)
+por si aparece otro límite distinto, y Ajustes explica el motivo en lugar de
+decir «CPU» a secas: «Tu GPU admite 16 búferes por shader y los modelos
+necesitan 17».
+
+Verificado en la máquina que reproduce el fallo: `webgpu: true`,
+`heavyWebgpu: false`, 16 búferes, y el recorte completa en 1,99 s por CPU.
+
 ### Pendiente
 
 - **Real-ESRGAN / Real-CUGAN**: no hay build ONNX para web con licencia clara y

@@ -83,12 +83,14 @@ export default function Settings({ theme, onToggleTheme }) {
                 <Cpu size={15} /> Motor de cálculo
               </span>
               <span className="settings-row-desc">
-                {backend?.webgpu
+                {backend?.heavyWebgpu
                   ? 'WebGPU disponible — procesado acelerado por GPU.'
-                  : 'WebGPU no disponible en este dispositivo; se usa la CPU.'}
+                  : backend?.webgpu
+                    ? `Tu GPU admite ${backend.maxStorageBuffers} búferes por shader y los modelos necesitan 17, así que se usa la CPU.`
+                    : 'WebGPU no disponible en este dispositivo; se usa la CPU.'}
               </span>
             </span>
-            <span className="settings-row-value" data-metric>{backend ? (backend.webgpu ? 'WebGPU' : 'CPU') : '…'}</span>
+            <span className="settings-row-value" data-metric>{backend ? (backend.heavyWebgpu ? 'WebGPU' : 'CPU') : '…'}</span>
           </div>
         </div>
       </section>

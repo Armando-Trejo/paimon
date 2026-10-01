@@ -90,17 +90,36 @@ export async function getModelBadgeLabels() {
 // Caché en memoria de pipelines ya cargados: { cacheKey: pipeline }
 const _loaded = new Map();
 
+/**
+ * Modelos cuya ejecución en WebGPU ha fallado en ESTE dispositivo.
+ *
+ * Que un modelo cargue en WebGPU no garantiza que corra: los límites del
+ * adaptador solo se comprueban al compilar los shaders, es decir, durante la
+ * primera inferencia. Un caso real:
+ *
+ *   Too many storage buffers in shader. Current: 17, Max is 16
+ *
+ * El modelo cargó sin problema y reventó al ejecutarse. Una vez que sabemos
+ * que este modelo no corre aquí, se recuerda: reintentar WebGPU en cada
+ * imagen significaría pagar la carga del modelo dos veces, siempre.
+ */
+const _webgpuBroken = new Set();
+
 /** Carga (o reutiliza) el pipeline de recorte con el backend/dtype óptimo. */
-async function loadPipeline(modelCfg, onProgress) {
+async function loadPipeline(modelCfg, onProgress, forceDevice) {
   const backend = await detectBackend();
   const dtype = pickDtype(backend, modelCfg);
-  const cacheKey = `${modelCfg.hfModel}::${backend.device}::${dtype}`;
+  /* `heavyWebgpu` ya descarta los adaptadores que no pueden con los shaders de
+     estos modelos, así que normalmente no se llega siquiera a intentarlo. */
+  const device = forceDevice
+    || (_webgpuBroken.has(modelCfg.hfModel) || !backend.heavyWebgpu ? 'wasm' : 'webgpu');
+  const cacheKey = `${modelCfg.hfModel}::${device}::${dtype}`;
 
   if (_loaded.has(cacheKey)) return _loaded.get(cacheKey);
 
   const { pipeline } = await getTransformers();
   const opts = {
-    device: backend.device, // 'webgpu' | 'wasm'
+    device,            // 'webgpu' | 'wasm'
     dtype,
     progress_callback: downloadProgress(onProgress),
   };
@@ -111,12 +130,21 @@ async function loadPipeline(modelCfg, onProgress) {
   } catch (err) {
     // Un dtype declarado puede fallar de todas formas por una op no soportada
     // en este backend (típico en WebGPU). Se reintenta en WASM antes de rendirse.
-    console.warn(`[bg] ${backend.device}/${dtype} falló, reintentando en wasm:`, err?.message);
+    console.warn(`[bg] ${device}/${dtype} no carga, reintentando en wasm:`, err?.message);
+    _webgpuBroken.add(modelCfg.hfModel);
     pipe = await pipeline('background-removal', modelCfg.hfModel, { ...opts, device: 'wasm' });
+    _loaded.set(`${modelCfg.hfModel}::wasm::${dtype}`, pipe);
+    return pipe;
   }
 
   _loaded.set(cacheKey, pipe);
   return pipe;
+}
+
+/** ¿El fallo viene de un límite del adaptador WebGPU y no de la imagen? */
+function isWebGpuLimitError(err) {
+  const m = String(err?.message || err);
+  return /webgpu|storage buffers|shader|OrtRun|adapter|device lost/i.test(m);
 }
 
 /**
@@ -190,17 +218,41 @@ export async function removeBackground(sourceUrl, { modelId = 'fast', feather = 
   report(5, 'Preparando modelo…');
   throwIfAborted(signal);
 
-  const pipe = await loadPipeline(modelCfg, (dl) => {
+  const onDownload = (dl) => {
     // Descarga del modelo mapeada a 5→60%.
     report(5 + Math.round(dl * 0.55), 'Descargando modelo (solo la primera vez)…');
-  });
+  };
+
+  const pipe = await loadPipeline(modelCfg, onDownload);
 
   report(70, 'Detectando sujeto…');
   throwIfAborted(signal);
 
   // El pipeline devuelve un RawImage RGBA del tamaño del original, con el
   // fondo ya a alfa 0.
-  const out = await pipe(sourceUrl);
+  //
+  // El fallback a WASM estaba SOLO alrededor de la carga del modelo, y los
+  // límites de WebGPU no se comprueban hasta que se compilan los shaders — es
+  // decir, en la primera inferencia. Un adaptador con 16 storage buffers
+  // cargaba el modelo y después moría con «Too many storage buffers in shader.
+  // Current: 17, Max is 16», sin red debajo. Ahora el reintento envuelve la
+  // ejecución, que es donde el fallo ocurre de verdad.
+  let out;
+  try {
+    out = await pipe(sourceUrl);
+  } catch (err) {
+    throwIfAborted(signal);
+    if (!isWebGpuLimitError(err)) throw err;
+
+    console.warn('[bg] WebGPU no puede ejecutar este modelo, repitiendo en CPU:', err?.message);
+    _webgpuBroken.add(modelCfg.hfModel);
+    report(40, 'La GPU no puede con este modelo, usando la CPU…');
+
+    const cpuPipe = await loadPipeline(modelCfg, onDownload, 'wasm');
+    throwIfAborted(signal);
+    report(70, 'Detectando sujeto…');
+    out = await cpuPipe(sourceUrl);
+  }
   const result = Array.isArray(out) ? out[0] : out;
   throwIfAborted(signal);
 

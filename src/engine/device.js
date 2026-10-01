@@ -7,6 +7,10 @@
 
 let _cached = null;
 
+/* Buffers que necesitan los shaders de los modelos de segmentación. El error
+   observado es literal: «Current: 17, Max is 16». */
+const HEAVY_MODEL_STORAGE_BUFFERS = 17;
+
 /**
  * Detecta el mejor backend disponible.
  * WebGPU requiere Android 12+ / Chrome 121+ con GPU compatible, o desktop moderno.
@@ -16,10 +20,12 @@ export async function detectBackend() {
   if (_cached) return _cached;
 
   let webgpu = false;
+  let maxStorageBuffers = 0;
   try {
     if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
       const adapter = await navigator.gpu.requestAdapter();
       webgpu = !!adapter;
+      maxStorageBuffers = adapter?.limits?.maxStorageBuffersPerShaderStage || 0;
     }
   } catch {
     webgpu = false;
@@ -37,6 +43,17 @@ export async function detectBackend() {
   _cached = {
     device: webgpu ? 'webgpu' : 'wasm',
     webgpu,
+    maxStorageBuffers,
+    /* Los modelos de segmentación (BiRefNet, BEN2, MODNet, SlimSAM) compilan
+       shaders que necesitan 17 storage buffers. 16 es el MÍNIMO que exige la
+       especificación WebGPU, así que un montón de dispositivos reportan
+       exactamente 16 — toda Intel integrada y buena parte de los Android.
+       Ahí WebGPU carga el modelo sin rechistar y revienta al ejecutarlo:
+
+         Too many storage buffers in shader. Current: 17, Max is 16
+
+       Comprobarlo aquí evita descargar 109 MB a la GPU para tirarlos. */
+    heavyWebgpu: webgpu && maxStorageBuffers >= HEAVY_MODEL_STORAGE_BUFFERS,
     deviceMemoryGB,
     cores,
     isMobile,
