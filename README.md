@@ -12,7 +12,7 @@ Paimon Design Assistant is a modern, AI-powered image editing and manipulation t
 
 ## Downloads
 
-You can download the compiled applications directly from the **[Releases](https://github.com/ineditodigital-sudo/PAIMON-DESIGN-ASSISTAN/releases)** page on this repository.
+You can download the compiled applications directly from the **[Releases](https://github.com/Armando-Trejo/paimon/releases)** page on this repository.
 
 - **Android App**: Download the latest `.apk` file for Android devices.
 - **Desktop App**: Download the latest `.exe` installer for Windows.

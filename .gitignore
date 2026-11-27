@@ -37,3 +37,6 @@ inst_user_settings.tmp
 # desde skills-lock.json, que si se versiona.
 .claude/skills/
 .agents/
+
+# Configuración local de Claude Code
+.claude/
