@@ -1152,3 +1152,19 @@ La confirmación tiene que venir de la foto real.
 Verificado en teléfono (Android 16): recorte con ISNet descargado y cacheado, guardado en `Pictures/Paimon` visible en MediaStore, Upscaler sin red externa, sin errores de CSP en logcat.
 
 **Pendiente detectado:** el Upscaler pierde la transparencia (fondo negro) al escalar un recorte, justo el flujo «Magic Eraser → Continuar en Upscaler».
+
+## 12. v1.8 — «Navaja suiza»: de una captura de WhatsApp a SVG + PDF (27 nov 2026)
+
+Caso guía: el cliente manda una captura de su logo por WhatsApp y pide SVG y PDF. Flujo verificado en el teléfono: **Compartir → Paimon → Vectorizar → Usar este recorte → Enviar SVG + PDF** (~3 s de trazado).
+
+- **Compartir → Paimon** (plugin nativo `IncomingShare`): la imagen llega desde WhatsApp, Galería o Gmail y aparece «Selecciona una acción», con la acción recomendada según la imagen.
+- **Inicio**: sin saludo, contador ni splash; tarjeta «Abrir imagen» (Galería / Cámara). El «+» abre una imagen. Textos en tono profesional.
+- **Vectorizar capturas** (`engine/logoClean.js`): ampliación, mediana, detección automática de tintas (descarta mezclas de antialias por segmento y por croma, recupera tintas tragadas), moda 5×5, quitado de fondo por capas (marco del chat, burbuja, recuadro blanco) sin borrar formas del logo. Logo de prueba: error 5,06 → 0,82. Trazado en modo *cutout* (los huecos de «o», «a» salían rellenos en modo apilado).
+- **Recorte automático**: si es una captura de pantalla completa, el recorte se abre antes de trazar y ya encuadra el logo (`guessLogoRect`).
+- **SVG + PDF vectorial** (svg2pdf.js): verificado con PyMuPDF, 0 imágenes, 582 curvas Bézier, 3 tintas exactas. «Enviar» abre el menú del sistema con los dos archivos; «Guardar» los deja en Descargas › Paimon.
+- **Modelo «Máxima»** (ISNet + BiRefNet Lite 512), bordes sin orla al exportar, Upscaler con transparencia, ONNX en un **worker propio que se cierra al salir** del recorte: ISNet deja el WebView en 2,4 GB y la memoria de WebAssembly no se devuelve; cerrando el worker baja a 0,22 GB y el encadenado al Upscaler ya no se cierra.
+
+**Pendiente detectado:**
+- La foto de plantas se clasifica como «Ilustración» y propone Vectorizar primero (el clasificador confunde fotos de fondo desenfocado).
+- El pico de 2,4 GB durante el recorte puede no caber en teléfonos de 4 GB: valorar ISNet a 768² según `deviceMemory`.
+- Al abrir una herramienta conserva el scroll anterior.

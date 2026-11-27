@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { Download, Loader2, AlertTriangle, Columns2, Zap, ArrowRight } from 'lucide-react';
 import { downloadAndSaveFile } from '../utils/downloadHelper';
-import { upscaleImage, UPSCALE_MODELS, getUpscaleBadgeLabels, plannedInputSize } from '../engine/upscale';
+import { upscaleImage, UPSCALE_MODELS, getUpscaleBadgeLabels, plannedInputSize, disposeUpscalers } from '../engine/upscale';
 import { isAbortError } from '../engine/abort';
 import UploadArea from './UploadArea';
 import ChipGroup from './ChipGroup';
@@ -9,7 +9,6 @@ import ChainNext from './ChainNext';
 import ResultBurst from './ResultBurst';
 import { useHandoff } from '../workspace/useHandoff';
 
-const STATS_KEY = 'paimon_stats_count';
 
 function humanizePx(w, h) {
   if (!w || !h) return '';
@@ -107,8 +106,6 @@ export default function AIUpscaler() {
       setShowComparison(true);
       setBurst(MODELS.find((m) => m.id === selectedModel)?.scale || 2);
 
-      const prev = parseInt(localStorage.getItem(STATS_KEY) || '0', 10);
-      localStorage.setItem(STATS_KEY, String(prev + 1));
     } catch (err) {
       // Cancelar no es un fallo: no se muestra banner de error.
       if (isAbortError(err) || signal.aborted) {
@@ -184,6 +181,9 @@ export default function AIUpscaler() {
 
   useHandoff(handleFile);
 
+  // Al salir, fuera el modelo de TensorFlow.js (ver MagicEraser).
+  useEffect(() => () => { disposeUpscalers().catch(() => {}); }, []);
+
   const currentModelInfo = MODELS.find(m => m.id === selectedModel);
 
   const planned = origDims ? plannedInputSize(origDims.w, origDims.h, currentModelInfo?.scale || 2) : null;
@@ -191,8 +191,8 @@ export default function AIUpscaler() {
   return (
     <div className="tool-workspace">
       <div className="tool-workspace-header">
-        <h2>AI Upscaler</h2>
-        <p>Aumenta la resolución con ESRGAN. 100% local y privado.</p>
+        <h2>Aumentar resolución</h2>
+        <p>Duplica la resolución con IA. El procesamiento se realiza en el dispositivo.</p>
       </div>
 
       {!file && <UploadArea onFile={handleFile} />}

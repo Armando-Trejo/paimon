@@ -82,6 +82,20 @@ export function WorkspaceProvider({ children }) {
   }, []);
 
   /**
+   * Trabajo NUEVO que ya trae su imagen (elegida en el inicio o recibida por
+   * «Compartir → Paimon»): abre la herramienta y se la entrega, sin pasar por
+   * su zona de subida.
+   * @param {string} toolId
+   * @param {File} file
+   */
+  const openWithFile = useCallback((toolId, file) => {
+    setChain([]);
+    setPending({ id: ++nextId.current, file, fromId: null });
+    setView('home');
+    setActiveTool(toolId);
+  }, []);
+
+  /**
    * La herramienta destino recoge la imagen. Se consume una sola vez: si
    * después se carga otra a mano, la pendiente no debe reaparecer.
    */
@@ -93,9 +107,9 @@ export function WorkspaceProvider({ children }) {
 
   const value = useMemo(() => ({
     view, activeTool, pending, chain,
-    openTool, navigate, goBack, sendTo, takePending, clearChain,
+    openTool, openWithFile, navigate, goBack, sendTo, takePending, clearChain,
   }), [view, activeTool, pending, chain,
-       openTool, navigate, goBack, sendTo, takePending, clearChain]);
+       openTool, openWithFile, navigate, goBack, sendTo, takePending, clearChain]);
 
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
 }

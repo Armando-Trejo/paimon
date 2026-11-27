@@ -37,6 +37,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { throwIfAborted } from './abort';
+import { cleanLogo } from './logoClean';
 
 let _mod = null;
 
@@ -58,13 +59,43 @@ async function getTracer() {
  * peso de SVG sin ganancia visible. 1600px de lado mayor es de sobra para
  * cualquier logo o ilustración.
  */
-async function loadPixels(sourceUrl, maxSide = 1600) {
+async function loadImg(sourceUrl) {
   const img = new Image();
   await new Promise((res, rej) => {
     img.onload = res;
     img.onerror = () => rej(new Error('La imagen no se pudo leer.'));
     img.src = sourceUrl;
   });
+  return img;
+}
+
+/** Caja de los píxeles opacos (para recortar el lienzo del SVG al logo). */
+function opaqueBox(rgba, w, h) {
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (rgba[(y * w + x) * 4 + 3] > 0) {
+        if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+    }
+  }
+  if (x1 < 0) return null;
+  const pad = Math.round(Math.max(x1 - x0, y1 - y0) * 0.02);
+  return { x: Math.max(0, x0 - pad), y: Math.max(0, y0 - pad), w: Math.min(w, x1 + pad + 1) - Math.max(0, x0 - pad), h: Math.min(h, y1 + pad + 1) - Math.max(0, y0 - pad) };
+}
+
+/** Ajusta el lienzo del SVG a una caja (sin tocar los trazos). */
+function fitViewBox(svg, box) {
+  const vb = `${box.x} ${box.y} ${box.w} ${box.h}`;
+  svg = svg.replace(/viewBox="[^"]*"/, '');
+  return svg.replace(/<svg(\s[^>]*?)\swidth="[^"]*"/, '<svg$1')
+            .replace(/<svg(\s[^>]*?)\sheight="[^"]*"/, '<svg$1')
+            .replace(/<svg(?=\s)/, `<svg viewBox="${vb}" width="${box.w}" height="${box.h}"`);
+}
+
+async function loadPixels(sourceUrl, maxSide = 1600) {
+  const img = await loadImg(sourceUrl);
 
   let w = img.naturalWidth || img.width;
   let h = img.naturalHeight || img.height;
@@ -84,6 +115,9 @@ async function loadPixels(sourceUrl, maxSide = 1600) {
 /** Añade viewBox si falta → SVG escalable y nítido a cualquier tamaño. */
 function optimizeSvg(svg, width, height) {
   if (!svg) return svg;
+  // VTracer emite un rectángulo del lienzo entero con fill="none" (la región
+  // transparente): no pinta nada y solo engorda el archivo.
+  svg = svg.replace(/<path[^>]*fill="none"[^>]*\/>\s*/g, '');
   if (!/viewBox=/.test(svg)) {
     svg = svg.replace(
       /<svg\b/,
@@ -129,7 +163,17 @@ export async function vectorizeImage(sourceUrl, opts) {
 
   onProgress?.(10, 'Preparando imagen…');
   throwIfAborted(signal);
-  const { rgba, width, height } = await loadPixels(sourceUrl);
+  /* Modo logo: se amplía, limpia y aplana a las tintas reales antes de
+     trazar (ver logoClean.js: error 5,06 → 0,82 con una captura de WhatsApp),
+     y opcionalmente se quita el fondo. */
+  let rgba, width, height, inks = null, removedBg = null;
+  if (opts?.cleanLogo) {
+    onProgress?.(20, 'Limpiando la imagen y detectando tintas…');
+    const r = cleanLogo(await loadImg(sourceUrl), { removeBackground: opts.removeBackground !== false });
+    ({ rgba, width, height, inks, removedBg } = r);
+  } else {
+    ({ rgba, width, height } = await loadPixels(sourceUrl));
+  }
   throwIfAborted(signal);
 
   onProgress?.(35, 'Cargando trazador…');
@@ -141,8 +185,18 @@ export async function vectorizeImage(sourceUrl, opts) {
   try {
     cfg.setColorMode(colorMode === 'color' ? 0 : 1);   // 0 = Color, 1 = Binary
     cfg.setPathSimplifyMode(1);                        // 1 = Spline (Béziers)
-    cfg.setColorPrecision(Math.max(1, Math.min(8, Math.round(colorDepth))));
-    cfg.setLayerDifference(Math.max(0, Math.min(64, Math.round(grouping))));
+    /* Con transparencia, modo «cutout»: en el modo apilado (el de por
+       defecto) wasm_vtracer 0.2 dibuja la letra entera y espera pintar el
+       hueco encima con el color de fondo; si el fondo es transparente, el
+       hueco no se pinta y la «o» y la «a» salen rellenas. Comprobado con el
+       mismo .wasm: apilado → «o» rellena; cutout → hueco correcto. */
+    let transparent = false;
+    for (let i = 3; i < rgba.length; i += 4) { if (rgba[i] < 255) { transparent = true; break; } }
+    cfg.setHierarchical(transparent ? 1 : 0);
+    /* Con el logo ya aplanado a sus tintas, VTracer no debe volver a agrupar:
+       dos azules de marca parecidos se fundirían en uno. */
+    cfg.setColorPrecision(opts?.cleanLogo ? 8 : Math.max(1, Math.min(8, Math.round(colorDepth))));
+    cfg.setLayerDifference(opts?.cleanLogo ? 1 : Math.max(0, Math.min(64, Math.round(grouping))));
     cfg.setCornerThreshold(Math.max(0, Math.min(180, Math.round(corners))));
     cfg.setFilterSpeckle(Math.max(0, Math.round(despeckle)));
 
@@ -151,7 +205,12 @@ export async function vectorizeImage(sourceUrl, opts) {
     if (colorMode !== 'color') svg = applyMonoColor(svg, monoColor);
 
     onProgress?.(90, 'Optimizando SVG…');
-    return { svg: optimizeSvg(svg, width, height), width, height };
+    svg = optimizeSvg(svg, width, height);
+    // Sin fondo, el lienzo se ajusta al logo: lo que se entrega es el logo,
+    // no un rectángulo vacío alrededor.
+    const box = removedBg ? opaqueBox(rgba, width, height) : null;
+    if (box) svg = fitViewBox(svg, box);
+    return { svg, width: box?.w || width, height: box?.h || height, inks, removedBg };
   } finally {
     // El objeto vive en la memoria del WASM: sin `free()` se acumula en cada
     // trazado, y con el re-trazado en vivo eso son decenas por sesión.

@@ -1,10 +1,10 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { Download, Eraser, Brush, Undo2, Redo2, Loader2, AlertTriangle, Zap, Columns2, HardDriveDownload, SlidersHorizontal, Crosshair, Maximize2, Plus, Minus } from 'lucide-react';
 import { downloadAndSaveFile, compressImageIfNeeded } from '../utils/downloadHelper';
-import { removeBackground, BG_MODELS, getModelBadgeLabels, getAvailableModels, getHiddenModelReason, getModelSizeMB } from '../engine/backgroundRemoval';
+import { removeBackground, BG_MODELS, getModelBadgeLabels, getAvailableModels, getHiddenModelReason, getModelSizeMB, warmupModel, disposeModels } from '../engine/backgroundRemoval';
 import { getModelsCacheStatus, isMeteredConnection, CONFIRM_DOWNLOAD_MB } from '../engine/modelCache';
 import { isAbortError } from '../engine/abort';
-import { createClickSegmenter } from '../engine/clickSegment';
+import { createClickSegmenter, disposeSam } from '../engine/clickSegment';
 import { guideFromRgba, guidedFilter, estimateBackgroundMap, decontaminateStrip } from '../engine/matting';
 import { useCanvasGestures } from '../utils/useCanvasGestures';
 import { tapLight, tapMedium, notifySuccess, notifyError } from '../utils/haptics';
@@ -16,7 +16,6 @@ import ResultBurst from './ResultBurst';
 import ChainNext from './ChainNext';
 import { useHandoff } from '../workspace/useHandoff';
 
-const STATS_KEY = 'paimon_stats_count';
 
 // ─── Modelos (BiRefNet MIT · MODNet Apache-2.0 → uso comercial permitido) ──────
 
@@ -35,7 +34,7 @@ const MAX_HISTORY   = 10;
 // ─── Progress phase (fallback si el servicio no envía texto) ───────────────────
 function getProgressPhase(pct) {
   if (pct < 10) return 'Iniciando modelo IA…';
-  if (pct < 60) return 'Descargando modelo (solo la primera vez)…';
+  if (pct < 60) return 'Preparando el modelo…';
   if (pct < 75) return 'Analizando imagen…';
   if (pct < 88) return 'Detectando sujeto…';
   if (pct < 95) return 'Refinando bordes…';
@@ -128,6 +127,15 @@ export default function MagicEraser() {
 
   useEffect(() => revokeAllUrls, [revokeAllUrls]);
 
+  /* Al salir de la herramienta se liberan los modelos. «Máxima» deja ~300 MB
+     en memoria y, al pasar con «Continuar en» al Upscaler, Android mataba la
+     app (señal 9, 336 MB de RSS) en cuanto TensorFlow.js cargaba lo suyo.
+     Volver a entrar los recarga desde la caché (sin descargar nada). */
+  useEffect(() => () => {
+    disposeModels().catch(() => {});
+    disposeSam().catch(() => {});
+  }, []);
+
   // ── Pesos reales de descarga para este dispositivo ──────────────────────────
   useEffect(() => {
     getModelBadgeLabels().then(setBadgeLabels).catch(() => {});
@@ -151,6 +159,18 @@ export default function MagicEraser() {
   }, [modelId]);
 
   const needsDownload = cachedMap[modelId] === false;
+
+  /* Precarga: si el modelo ya está en el teléfono, se carga mientras el
+     usuario elige la foto. Cargar «Máxima» (dos modelos) son ~20 s en un
+     teléfono sin GPU, y antes se pagaban DESPUÉS de tocar el botón. Corre en
+     el Worker de ONNX, así que no traba la pantalla. Solo con el modelo ya
+     guardado: precargar no debe gastar datos. */
+  useEffect(() => {
+    if (cachedMap[modelId] !== true) return;
+    // «Máxima» usa además el ISNet de «General»: los dos tienen que estar.
+    if (BG_MODELS[modelId]?.guide && cachedMap.general !== true) return;
+    warmupModel(modelId).catch(() => {});
+  }, [modelId, cachedMap]);
 
   // ── File handler ────────────────────────────────────────────────────────────
   const handleFile = async (selected) => {
@@ -234,8 +254,6 @@ export default function MagicEraser() {
       notifySuccess();
       setBurst({ w: cutoutImg.width, h: cutoutImg.height });
 
-      const prev = parseInt(localStorage.getItem(STATS_KEY) || '0', 10);
-      localStorage.setItem(STATS_KEY, String(prev + 1));
     } catch (err) {
       // Cancelar no es un fallo: no se muestra banner de error.
       if (isAbortError(err) || signal.aborted) {
@@ -777,8 +795,8 @@ export default function MagicEraser() {
       )}
 
       <div className="tool-workspace-header">
-        <h2>Magic Eraser</h2>
-        <p>Elimina fondos con IA. Perfecciona bordes manualmente.</p>
+        <h2>Eliminar fondo</h2>
+        <p>Genera un PNG con transparencia. Puedes ajustar los bordes con el pincel.</p>
       </div>
 
       {/* Upload */}

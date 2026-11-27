@@ -1,52 +1,47 @@
-import { useState, useEffect, useCallback } from 'react';
-import { ChevronRight, PlaneTakeoff } from 'lucide-react';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { ChevronRight, Images, Camera, Share2 } from 'lucide-react';
 import { getRecentFiles, deleteRecentFile } from '../utils/recentFiles';
 import RecentFileCard from './RecentFileCard';
 import ToolCard from './ToolCard';
 import { TOOLS } from '../toolCatalog';
 
-const STATS_KEY = 'paimon_stats_count';
 
-export default function Dashboard({ onSelectTool, onPreloadTool, onViewRecent }) {
+export default function Dashboard({ onSelectTool, onPreloadTool, onViewRecent, onImage }) {
+  const galleryRef = useRef(null);
+  const cameraRef  = useRef(null);
+  const pick = (e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) onImage?.(f); };
   const [recentFiles, setRecentFiles]       = useState([]);
-  /* localStorage ya esta disponible en el primer render: leerlo en un efecto
-     provocaba un render extra con el contador a 0 y luego el valor real. */
-  const [processedCount] = useState(
-    () => parseInt(localStorage.getItem(STATS_KEY) || '0', 10)
-  );
 
   const refresh = useCallback(() => { getRecentFiles().then(setRecentFiles); }, []);
   useEffect(() => { refresh(); }, [refresh]);
 
   const handleDelete = async (id) => setRecentFiles(await deleteRecentFile(id));
 
-  const hour = new Date().getHours();
-  const greeting = hour < 12 ? 'Buenos días' : hour < 19 ? 'Buenas tardes' : 'Buenas noches';
 
   return (
     <div className="dashboard-container">
-      {/* ── Saludo ──
-          La píldora de «sin conexión» estaba ENCIMA del titular, en posición
-          de antetítulo — el patrón que hace que un titular parezca un pie de
-          foto. Ahora va debajo, como lo que es: un dato sobre el producto, no
-          una introducción al saludo. */}
-      <div className="dashboard-greeting fade-in-up">
-        <h2>{greeting}</h2>
-        <p>¿Con qué herramienta empezamos hoy?</p>
-        <span className="offline-pill">
-          <PlaneTakeoff size={13} /> Funciona sin conexión
-        </span>
-      </div>
-
-      {/* ── El contador, a escala de dato ──
-          Era una línea de texto de 0,82rem perdida bajo el saludo. Es el único
-          número que la app sabe de ti: se trata como tal. */}
-      {processedCount > 0 && (
-        <div className="stat-hero fade-in-up">
-          <strong>{processedCount}</strong>
-          <span>{processedCount === 1 ? 'imagen procesada' : 'imágenes procesadas'}</span>
+      {/* ── Empezar por la imagen ──
+          La navaja suiza parte de lo que llegó (una captura, una foto), no de
+          la herramienta: se elige la imagen y la app propone qué hacer. */}
+      <section className="start-card">
+        <div>
+          <h2>Abrir imagen</h2>
+          <p>Selecciona una imagen para ver las acciones disponibles.</p>
         </div>
-      )}
+        <div className="start-actions">
+          <button className="btn-primary" onClick={() => galleryRef.current?.click()}>
+            <Images size={18} /> Galería
+          </button>
+          <button className="btn-secondary" onClick={() => cameraRef.current?.click()}>
+            <Camera size={18} /> Cámara
+          </button>
+        </div>
+        <span className="start-hint">
+          <Share2 size={13} /> También puedes enviar imágenes a Paimon desde el menú Compartir de otras aplicaciones.
+        </span>
+        <input ref={galleryRef} type="file" accept="image/*" className="hidden-input" onChange={pick} />
+        <input ref={cameraRef} type="file" accept="image/*" capture="environment" className="hidden-input" onChange={pick} />
+      </section>
 
       {/* ── Bento de herramientas ── */}
       <section>

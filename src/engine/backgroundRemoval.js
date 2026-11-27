@@ -24,6 +24,7 @@ import { getTransformers, downloadProgress } from './transformers';
 import { throwIfAborted } from './abort';
 import { refineAlpha, combineWithGuide } from './matting';
 import { fetchModelBytes } from './modelCache';
+import { workerOrt, terminateOrtWorker } from './onnxWorkerClient';
 
 // Catálogo de modelos de recorte.
 //
@@ -319,16 +320,47 @@ const _sessions = new Map();
  * tanto la inferencia como la precarga (antes la precarga se saltaba el
  * desalojo y podía dejar dos sesiones vivas).
  */
+/* Cargas en curso: la precarga al abrir el Eraser y el botón «Eliminar
+   fondo» pueden pedir la misma sesión a la vez; sin esto se creaban dos y se
+   duplicaba la memoria. */
+const _pending = new Map();
+let _generation = 0;
+
 async function getOnnxSession(ort, cfg, onDownload, { url = cfg.onnxUrl, keep = [] } = {}) {
   const cached = _sessions.get(url);
   if (cached) return cached;
+  if (_pending.has(url)) return _pending.get(url);
   for (const [u, old] of _sessions) {
     if (u !== url && !keep.includes(u)) { _sessions.delete(u); try { old.release?.(); } catch { /* noop */ } }
   }
-  const bytes = await fetchModelBytes(url, onDownload);
-  const sess = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'] });
-  _sessions.set(url, sess);
-  return sess;
+  const gen = _generation;
+  const p = (async () => {
+    const bytes = await fetchModelBytes(url, onDownload);
+    /* Sin «arena» ni patrón de memoria: ONNX Runtime reserva por adelantado
+       para ir más rápido, y en el teléfono esa reserva fue la diferencia entre
+       caber o no (medido: el proceso del WebView llegó a 2,4 GB con «Máxima»
+       y Android lo mató). */
+    const sess = await ort.InferenceSession.create(bytes, {
+      executionProviders: ['wasm'],
+      enableCpuMemArena: false,
+      enableMemPattern: false,
+    });
+    /* Si mientras cargaba se liberó todo (el usuario salió de la
+       herramienta), no se guarda: quedaría vivo sin que nadie lo use. */
+    if (gen === _generation) _sessions.set(url, sess);
+    else queueMicrotask(() => { try { sess.release?.(); } catch { /* noop */ } });
+    return sess;
+  })();
+  _pending.set(url, p);
+  try { return await p; } finally { _pending.delete(url); }
+}
+
+/** Libera una sesión ONNX y la saca de la caché de sesiones. */
+function releaseSession(url) {
+  const sess = _sessions.get(url);
+  if (!sess) return;
+  _sessions.delete(url);
+  try { sess.release?.(); } catch { /* noop */ }
 }
 
 /** Sesión del modelo guía, probando sus variantes en orden (fp16 → fp32). */
@@ -338,7 +370,7 @@ async function getGuideSession(ort, cfg, onDownload) {
   for (const url of cfg.guide.onnxUrls) {
     if (_brokenGuide.has(url)) continue;
     try {
-      return await getOnnxSession(ort, cfg, onDownload, { url, keep: [cfg.onnxUrl] });
+      return await getOnnxSession(ort, cfg, onDownload, { url, keep: [] });
     } catch (err) {
       console.warn('[bg] guía no carga:', url.split('/').pop(), err?.message);
       _brokenGuide.add(url);
@@ -359,8 +391,10 @@ async function getGuideSession(ort, cfg, onDownload) {
  * empaqueta una vez y comparten `env` (y por tanto los wasmPaths locales).
  */
 async function getOrt() {
-  await getTransformers();
-  return import('onnxruntime-web-dist/ort.webgpu.bundle.min.mjs');
+  /* Los modelos «onnx» (ISNet, U²-Netp, BiRefNet) corren en un worker propio
+     que se cierra al salir del recorte: es la única forma de que el teléfono
+     recupere los ~2 GB que deja ISNet a 1024² (ver onnxWorker.js). */
+  return workerOrt;
 }
 
 /**
@@ -371,13 +405,17 @@ async function getOrt() {
  */
 async function runOnnxModel(cfg, image, onProgress, signal) {
   const ort = await getOrt();
-  /* La descarga (si la hay) ocupa el tramo 10–55 de la barra. */
+  /* Las fases van con texto propio: antes la barra decía «Descargando
+     modelo (solo la primera vez)» aunque ya estuviera guardado, y se quedaba
+     en ese texto mientras el modelo CARGABA, que es lo que de verdad tarda.
+     «Descargando» solo aparece si `fetchModelBytes` está bajando algo. */
+  onProgress?.(5, 'Preparando el modelo…');
   const sess = await getOnnxSession(
     ort, cfg,
-    (dl) => onProgress?.(10 + Math.round(dl * (cfg.guide ? 0.15 : 0.45))),
-    { keep: cfg.guide ? cfg.guide.onnxUrls : [] },
+    (dl) => onProgress?.(5 + Math.round(dl * 0.45), `Descargando modelo… ${dl}% (solo la primera vez)`),
+    { keep: [] },
   );
-  onProgress?.(60);
+  onProgress?.(cfg.guide ? 50 : 60, 'Buscando la figura…');
 
   const S = cfg.inputSize;
   const W = image.naturalWidth || image.width;
@@ -385,7 +423,7 @@ async function runOnnxModel(cfg, image, onProgress, signal) {
 
   // ── Pasada 1: imagen completa ────────────────────────────────────────────
   const coarse = await infer(ort, sess, cfg, image, 0, 0, W, H, S);
-  onProgress?.(80);
+  onProgress?.(cfg.guide ? 65 : 80, cfg.guide ? 'Revisando la figura con el segundo modelo…' : 'Afinando bordes…');
   throwIfAborted(signal);
 
   /* ── Pasada 2: solo el sujeto ────────────────────────────────────────────
@@ -400,17 +438,27 @@ async function runOnnxModel(cfg, image, onProgress, signal) {
   if (cfg.guide) {
     /* La guía se carga DESPUÉS de la pasada base: si no cabe en memoria, ya
        hay un recorte válido (el de ISNet) que devolver. */
+    /* De uno en uno: se libera ISNet antes de cargar BiRefNet y BiRefNet al
+       terminar. El montón de WebAssembly no se encoge, así que el pico es el
+       mayor de los dos en vez de la suma. A cambio, cada recorte vuelve a
+       cargar los modelos desde la caché (unos segundos, sin descargar). */
+    releaseSession(cfg.onnxUrl);
+    let gSessRef = null;
     try {
-      const gSess = await getGuideSession(ort, cfg, (dl) => onProgress?.(25 + Math.round(dl * 0.3)));
-      onProgress?.(70);
+      const gSess = gSessRef = await getGuideSession(ort, cfg,
+        (dl) => onProgress?.(65, `Descargando el segundo modelo… ${dl}% (solo la primera vez)`));
+      onProgress?.(72, 'Revisando la figura con el segundo modelo…');
       throwIfAborted(signal);
       const G = cfg.guide.inputSize;
       const gMask = await infer(ort, gSess, cfg.guide, image, 0, 0, W, H, G);
+      onProgress?.(92, 'Uniendo los dos modelos…');
       throwIfAborted(signal);
       return { mask: combineWithGuide(coarse, S, gMask, G), size: S, w: S, h: S };
     } catch (err) {
       if (err?.name === 'AbortError') throw err;
       console.warn('[bg] sin guía, se usa solo ISNet:', err?.message);
+    } finally {
+      if (gSessRef) for (const u of cfg.guide.onnxUrls) releaseSession(u);
     }
   }
   if (cfg.twoPass === false) return { mask: coarse, size: S, w: S, h: S };
@@ -566,10 +614,10 @@ export async function removeBackground(sourceUrl, { modelId = 'general', feather
 
   if (modelCfg.runner === 'onnx') {
     // ── Modelo ejecutado con ONNX Runtime directo ──────────────────────────
-    report(30, 'Descargando modelo (solo la primera vez)…');
+    report(30, 'Preparando el modelo…');
     throwIfAborted(signal);
     try {
-      const r = await runOnnxModel(modelCfg, image, (p) => report(30 + Math.round(p * 0.4)), signal);
+      const r = await runOnnxModel(modelCfg, image, (p, phase) => report(30 + Math.round(p * 0.4), phase), signal);
       rawMask = r.mask; maskW = r.size; maskH = r.size;
       if (r.crop) twoPass = r;
     } catch (err) {
@@ -734,6 +782,9 @@ export async function warmupModel(modelId = 'general', onProgress) {
     // No pasa por el pipeline: crear la sesión deja el .onnx en Cache Storage.
     const ort = await getOrt();
     await getOnnxSession(ort, modelCfg, (dl) => onProgress?.(dl));
+    /* La guía no se precarga: con «Máxima» los dos modelos ya no conviven en
+       memoria (ver runOnnxModel). Solo se asegura que esté descargada. */
+    if (modelCfg.guide) await fetchModelBytes(modelCfg.guide.onnxUrls[0], (dl) => onProgress?.(dl)).catch(() => {});
     onProgress?.(100);
     return true;
   }
@@ -747,6 +798,11 @@ export async function warmupModel(modelId = 'general', onProgress) {
  * vivos y en móvil eso acaba en OOM.
  */
 export async function disposeModels() {
+  _generation++;
+  _pending.clear();
+  // Cerrar el worker devuelve la memoria de WebAssembly al sistema.
+  _sessions.clear();
+  terminateOrtWorker();
   const sessions = [..._sessions.values()];
   _sessions.clear();
   await Promise.all(sessions.map((x) => Promise.resolve(x.release?.()).catch(() => {})));

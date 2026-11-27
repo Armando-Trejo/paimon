@@ -36,7 +36,7 @@ export default function BottomNav({ view, onNavigate, onOpenTools }) {
     <nav className="bottom-nav" aria-label="Navegación principal">
       <NavItem {...home} view={view} onNavigate={onNavigate} />
       <NavItem {...recent} view={view} onNavigate={onNavigate} />
-      <button className="bottom-nav-fab" onClick={onOpenTools} aria-label="Abrir herramientas">
+      <button className="bottom-nav-fab" onClick={onOpenTools} aria-label="Abrir una imagen">
         <Plus size={24} />
       </button>
       <NavItem {...settings} view={view} onNavigate={onNavigate} />

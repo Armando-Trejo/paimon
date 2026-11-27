@@ -1,15 +1,18 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { Download, Loader2, AlertTriangle, Layers, Sparkles, Square, Palette, Camera, SlidersHorizontal } from 'lucide-react';
+import { Download, Loader2, AlertTriangle, Layers, Square, Palette, Camera, SlidersHorizontal, Send, Crop, Eye, Moon, Wand2, Eraser, RotateCcw } from 'lucide-react';
 import UploadArea from './UploadArea';
 import Sheet from './Sheet';
 import ResultBurst from './ResultBurst';
 import { useHandoff } from '../workspace/useHandoff';
-import { downloadAndSaveFile } from '../utils/downloadHelper';
+import { shareFiles, saveFiles } from '../utils/downloadHelper';
+import { svgToPdfBlob } from '../engine/exportVector';
+import { guessLogoRect } from '../engine/logoClean';
+import CropOverlay from './CropOverlay';
+import { notifySuccess, tapLight } from '../utils/haptics';
 import { vectorizeImage, getSvgStats } from '../engine/vectorize';
-import { analyzeImage, typeLabel } from '../engine/imageAnalysis';
+import { analyzeImage } from '../engine/imageAnalysis';
 import { isAbortError } from '../engine/abort';
 
-const STATS_KEY = 'paimon_stats_count';
 
 /* Por encima de esto, re-trazar al mover un control se nota como un tirón, así
    que se pide a mano. Es ~2 frames de margen sobre los 153 ms que cuesta un
@@ -57,6 +60,22 @@ export default function Vectorizer() {
   const [error, setError]               = useState(null);
   const [svgStats, setSvgStats]         = useState(null);
   const [detected, setDetected]         = useState(null); // { type } auto-detección
+  /* Modo logo: limpia la captura y la aplana a sus tintas antes de trazar
+     (engine/logoClean.js). Se activa solo cuando lo detectado es un logo o
+     una ilustración; en una foto no tiene sentido. */
+  const [cleanMode, setCleanMode]       = useState(true);
+  const [removeBg, setRemoveBg]         = useState(true);
+  const [inks, setInks]                 = useState(null);
+  const [cropOpen, setCropOpen]         = useState(false);
+  const [cropFirst, setCropFirst]       = useState(false);
+  const [cropGuess, setCropGuess]       = useState(null);    // dónde parece estar el logo   // recorte abierto antes del primer trazado
+  const [showOriginal, setShowOriginal] = useState(false);
+  const [darkStage, setDarkStage]       = useState(false);
+  const [busyAction, setBusyAction]     = useState(null);   // 'share' | 'save'
+  /* Al cargar una imagen se traza sola: el caso de uso es «me mandaron una
+     captura, necesito el SVG», y un botón «Trazar» intermedio es un toque que
+     no decide nada. */
+  const [runToken, setRunToken]         = useState(0);
 
   // Controls
   const [colorMode, setColorMode]   = useState('color');
@@ -128,6 +147,8 @@ export default function Vectorizer() {
          lugar de un número fijo. */
       setColorMode(analysis.suggestedColorMode);
       if (analysis.suggestedColorMode === 'monochrome') setMonoColor(analysis.dominantInk);
+      setCleanMode(analysis.suggestedPreset !== 'photo');
+      setRemoveBg(analysis.suggestedPreset !== 'photo');
       setDetected({
         type: analysis.suggestedPreset,
         mode: analysis.suggestedColorMode,
@@ -136,6 +157,25 @@ export default function Vectorizer() {
       setStale(false);
     } catch {
       /* si falla, se quedan los valores por defecto */
+    }
+    /* Una captura de pantalla completa (chat, web) trae mucho más que el
+       logo: se abre el recorte ANTES de trazar. Trazar todo y recortar
+       después costaba dos toques más y un trazado tirado. Si se cierra sin
+       recortar, se traza la imagen entera. */
+    const dims = await new Promise((res) => {
+      const im = new Image();
+      im.onload = () => res({ w: im.naturalWidth, h: im.naturalHeight, im });
+      im.onerror = () => res(null);
+      im.src = url;
+    });
+    if (dims && dims.w >= 600 && dims.h / dims.w > 1.6) {
+      let guess = null;
+      try { guess = guessLogoRect(dims.im); } catch { /* sin pista */ }
+      setCropGuess(guess);
+      setCropFirst(true);
+      setCropOpen(true);
+    } else {
+      setRunToken((t) => t + 1);
     }
   };
 
@@ -157,19 +197,22 @@ export default function Vectorizer() {
     const startedAt = performance.now();
 
     try {
-      const { svg } = await vectorizeImage(previewUrl, {
+      const { svg, inks: foundInks } = await vectorizeImage(previewUrl, {
         colorMode,
         colorDepth,
         grouping,
         corners,
         despeckle,
         monoColor,
+        cleanLogo: cleanMode,
+        removeBackground: removeBg,
         signal,
         onProgress: (_pct, phase) => { if (!signal.aborted && phase) setProgressText(phase); },
       });
 
       if (signal.aborted) return;
       setSvgContent(svg);
+      setInks(foundInks);
       setSvgStats(getSvgStats(svg));
       setIsProcessing(false);
       setStale(false);
@@ -179,8 +222,6 @@ export default function Vectorizer() {
         setBurst({ stat: st.curves.toLocaleString('es'), label: 'curvas Bézier' });
       }
 
-      const prev = parseInt(localStorage.getItem(STATS_KEY) || '0', 10);
-      localStorage.setItem(STATS_KEY, String(prev + 1));
     } catch (err) {
       // Cancelar no es un fallo: no se muestra banner de error.
       if (isAbortError(err) || signal.aborted) {
@@ -202,15 +243,45 @@ export default function Vectorizer() {
     setProgressText('');
   };
 
-  const handleDownload = async () => {
-    if (!svgContent) return;
-    const blob = new Blob([svgContent], { type: 'image/svg+xml' });
-    const url  = URL.createObjectURL(blob);
+  /** Nombre base a partir del archivo del cliente («logo-cliente-vector»). */
+  const baseName = () => {
+    const raw = (file?.name || 'paimon').replace(/\.[^.]+$/, '');
+    const clean = raw.replace(/[^\w\-áéíóúñÁÉÍÓÚÑ]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+    return `${clean || 'paimon'}-vector`;
+  };
+
+  /** SVG + PDF vectorial, listos para enviar o guardar. */
+  const buildFiles = async () => {
+    const name = baseName();
+    const svgBlob = new Blob([svgContent], { type: 'image/svg+xml' });
+    const pdfBlob = await svgToPdfBlob(svgContent);
+    return [{ blob: svgBlob, name: `${name}.svg` }, { blob: pdfBlob, name: `${name}.pdf` }];
+  };
+
+  const runAction = async (kind) => {
+    if (!svgContent || busyAction) return;
+    setBusyAction(kind);
+    tapLight();
     try {
-      await downloadAndSaveFile(url, 'paimon-vector.svg', 'image/svg+xml');
+      const files = await buildFiles();
+      const ok = kind === 'share' ? await shareFiles(files, 'Logo en vectores') : await saveFiles(files);
+      if (ok) notifySuccess();
+    } catch (err) {
+      console.error(err);
+      setError('No se pudieron preparar los archivos. Intenta de nuevo.');
     } finally {
-      URL.revokeObjectURL(url);
+      setBusyAction(null);
     }
+  };
+
+  /* Recorte: la imagen recortada sustituye a la de entrada y se vuelve a
+     trazar sola. */
+  const applyCrop = (url) => {
+    setCropOpen(false);
+    setCropFirst(false);
+    setPreviewUrl((prev) => { if (prev) { try { URL.revokeObjectURL(prev); } catch { /* noop */ } } return url; });
+    setSvgContent(null);
+    setRunToken((t) => t + 1);
   };
 
   const resetState = () => {
@@ -218,7 +289,8 @@ export default function Vectorizer() {
     abortRef.current = null;
     revokePreview();
     setFile(null);
-    setSvgContent(null); setSvgStats(null); setError(null); setDetected(null);
+    setSvgContent(null); setSvgStats(null); setError(null); setDetected(null); setInks(null);
+    setShowOriginal(false);
   };
 
   /* Re-trazado en vivo cuando sale barato.
@@ -242,14 +314,18 @@ export default function Vectorizer() {
     return () => clearTimeout(t);
   }, [stale, liveRetrace, isProcessing]);
 
+  useEffect(() => {
+    if (runToken) retraceRef.current?.();
+  }, [runToken]);
+
   /* Si otra herramienta mandó aquí su resultado, se carga solo. */
   useHandoff(handleFile);
 
   return (
     <div className="tool-workspace">
       <div className="tool-workspace-header">
-        <h2>Vectorizer</h2>
-        <p>Convierte imágenes a SVG con curvas Bézier reales, editables en Illustrator o Figma.</p>
+        <h2>Vectorizar</h2>
+        <p>Convierte logotipos e ilustraciones a SVG y PDF editables en Illustrator o Figma.</p>
       </div>
 
       {!file && <UploadArea onFile={handleFile} />}
@@ -264,86 +340,65 @@ export default function Vectorizer() {
               562px en un movil— y la vista previa empezaba en y=741, o sea
               fuera de pantalla: se subia una imagen y no se veia, se trazaba y
               tampoco. Los controles finos se han ido a una hoja inferior. */}
-          {!svgContent ? (
-            <div className="preview-box stage-preview">
+          <div className={`vector-stage${darkStage ? ' is-dark' : ''}`}>
+            {svgContent && !showOriginal ? (
+              <div className="svg-result" key={svgContent.length} dangerouslySetInnerHTML={{ __html: svgContent }} />
+            ) : (
               <img src={previewUrl} alt="Original" />
-              {isProcessing && (
-                <div className="loading-overlay">
-                  <Loader2 className="spinner" size={44} />
-                  <p>{progressText || 'Calculando curvas…'}</p>
-                </div>
-              )}
-            </div>
-          ) : (
-            <>
-              <div className="split-view">
-                <div className="split-view-panel">
-                  <span className="split-view-label">Original</span>
-                  <img src={previewUrl} alt="Original" />
-                </div>
-                <div className="split-view-panel">
-                  <span className="split-view-label">Vector SVG</span>
-                  <div className="svg-result" dangerouslySetInnerHTML={{ __html: svgContent }} />
-                </div>
-              </div>
-
-              {svgStats && (
-                <div className="svg-stats">
-                  <div className="svg-stat">
-                    <span className="svg-stat-value">{svgStats.curves}</span>
-                    <span className="svg-stat-label">Curvas Bézier</span>
-                  </div>
-                  <div className="svg-stat">
-                    <span className="svg-stat-value">{svgStats.paths}</span>
-                    <span className="svg-stat-label">Paths</span>
-                  </div>
-                  <div className="svg-stat">
-                    <span className="svg-stat-value">{svgStats.size}</span>
-                    <span className="svg-stat-label">Tamaño</span>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-
-          {/* Lo unico que se toca a menudo: el preset. En una fila, bajo el
-              resultado, para poder cambiarlo y volver a trazar viendo ambos. */}
-          <div className="stage-controls">
-            <div className="chip-group" role="radiogroup" aria-label="Preset">
-              {Object.entries(PRESETS).map(([key, p]) => (
-                <button
-                  key={key}
-                  type="button"
-                  role="radio"
-                  aria-checked={detected?.type === key}
-                  className={`chip${detected?.type === key ? ' active' : ''}`}
-                  onClick={() => { applyPreset(key); setDetected({ type: key }); setStale(true); }}
-                >
-                  <p.Icon size={13} /> {p.label}
+            )}
+            {isProcessing && <div className="scan-line" aria-hidden="true" />}
+            <div className="vector-stage-tools">
+              <button className="btn-tool" onClick={() => setCropOpen(true)} aria-label="Recortar" title="Recortar">
+                <Crop size={17} />
+              </button>
+              {svgContent && (
+                <button className={`btn-tool${showOriginal ? ' active' : ''}`}
+                  onPointerDown={() => setShowOriginal(true)} onPointerUp={() => setShowOriginal(false)}
+                  onPointerLeave={() => setShowOriginal(false)}
+                  aria-label="Mantén para ver el original" title="Mantén para ver el original">
+                  <Eye size={17} />
                 </button>
-              ))}
+              )}
+              <button className="btn-tool" onClick={() => setSheetOpen(true)} aria-label="Ajustes de trazado" title="Ajustes de trazado">
+                <SlidersHorizontal size={17} />
+              </button>
+              <button className={`btn-tool${darkStage ? ' active' : ''}`} onClick={() => setDarkStage((v) => !v)}
+                aria-label="Fondo oscuro" title="Ver sobre fondo oscuro">
+                <Moon size={17} />
+              </button>
             </div>
-            <button
-              className="btn-tool"
-              onClick={() => setSheetOpen(true)}
-              title="Ajustes de trazado"
-              aria-label="Ajustes de trazado"
-            >
-              <SlidersHorizontal size={18} />
-            </button>
           </div>
-
-          {detected && (
-            <p className="auto-detect-hint">
-              <Sparkles size={13} />
-              <span>
-                Detectado: <strong>{typeLabel(detected.type)}</strong>
-                {detected.mode === 'monochrome'
-                  ? ' de una tinta'
-                  : detected.inks ? ` · ${detected.inks} colores` : ''}
-              </span>
-            </p>
+          {isProcessing && (
+            <p className="stale-hint" aria-live="polite">{progressText || 'Calculando curvas…'}</p>
           )}
+
+          {svgContent && !isProcessing && (
+            <div className="ink-row">
+              {inks?.length ? (
+                <>
+                  {inks.map((c) => <span key={c} className="ink-dot" style={{ background: c }} title={c} />)}
+                  <span>{inks.length} {inks.length === 1 ? 'tinta' : 'tintas'} · {svgStats?.paths} figuras · {svgStats?.size}</span>
+                </>
+              ) : svgStats && (
+                <span>{svgStats.paths} figuras · {svgStats.curves} curvas · {svgStats.size}</span>
+              )}
+            </div>
+          )}
+
+          {/* Lo que cambia el resultado de un logo, a la vista y de un toque. */}
+          {detected?.type !== 'photo' && (
+            <div className="toggle-chips" role="group" aria-label="Limpieza">
+              <button className={`chip${cleanMode ? ' active' : ''}`} aria-pressed={cleanMode}
+                onClick={() => { setCleanMode((v) => !v); setStale(true); }}>
+                <Wand2 size={13} /> Limpieza de captura
+              </button>
+              <button className={`chip${removeBg ? ' active' : ''}`} aria-pressed={removeBg}
+                onClick={() => { setRemoveBg((v) => !v); setStale(true); }}>
+                <Eraser size={13} /> Eliminar fondo
+              </button>
+            </div>
+          )}
+
           {stale && !isProcessing && (
             <p className="stale-hint" aria-live="polite">
               {liveRetrace
@@ -356,6 +411,30 @@ export default function Vectorizer() {
 
       {/* Ajustes finos: fuera del camino hasta que hacen falta. */}
       <Sheet open={sheetOpen} title="Ajustes de trazado" onClose={() => setSheetOpen(false)}>
+        <div className="control-group">
+          <label>Tipo de imagen</label>
+          <div className="chip-group" role="radiogroup" aria-label="Preset">
+            {Object.entries(PRESETS).map(([key, p]) => (
+              <button
+                key={key}
+                type="button"
+                role="radio"
+                aria-checked={detected?.type === key}
+                className={`chip${detected?.type === key ? ' active' : ''}`}
+                onClick={() => {
+                  applyPreset(key);
+                  setDetected({ type: key });
+                  setCleanMode(key !== 'photo');
+                  setRemoveBg(key !== 'photo');
+                  setStale(true);
+                }}
+              >
+                <p.Icon size={13} /> {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="control-group">
           <label>Modo de color</label>
           <select value={colorMode} onChange={(e) => tweak(setColorMode)(e.target.value)} className="brutalist-input">
@@ -409,32 +488,48 @@ export default function Vectorizer() {
         />
       )}
 
-      {/* Acción principal en la zona del pulgar, no al final del scroll */}
+      {cropOpen && previewUrl && (
+        <CropOverlay
+          src={previewUrl}
+          hint={cropFirst ? 'Captura detectada. Ajusta el recuadro al logotipo.' : undefined}
+          initialRect={cropFirst ? cropGuess : null}
+          onApply={applyCrop}
+          onClose={() => {
+            setCropOpen(false);
+            // Cerrar sin recortar en el primer paso = trazar la imagen entera.
+            if (cropFirst) { setCropFirst(false); setRunToken((t) => t + 1); }
+          }}
+        />
+      )}
+
+      {/* Acción principal en la zona del pulgar: ENVIAR. El caso de uso
+          termina en WhatsApp o en un correo, no en la galería. */}
       {file && (
         <div className="action-dock">
           {isProcessing ? (
-            <button className="btn-primary" disabled>
-              <Loader2 className="spinner" size={17} /> Vectorizando…
+            <button className="btn-primary" onClick={cancelProcessing}>
+              <Loader2 className="spinner" size={17} /> Vectorizando… (cancelar)
             </button>
           ) : !svgContent || stale ? (
             <button className="btn-primary" onClick={() => handleVectorize()}>
               <Layers size={17} /> {svgContent ? 'Volver a trazar' : 'Trazar a SVG'}
             </button>
           ) : (
-            <button className="btn-primary" onClick={handleDownload}>
-              <Download size={17} /> Descargar SVG
+            <button className="btn-primary btn-accent-violet" onClick={() => runAction('share')} disabled={!!busyAction}>
+              {busyAction === 'share' ? <Loader2 className="spinner" size={17} /> : <Send size={17} />} Enviar SVG + PDF
             </button>
           )}
-          {/* Con un resultado obsoleto, descargar sigue disponible como acción
-              secundaria: el SVG anterior sigue siendo válido. */}
-          {svgContent && stale && !isProcessing && (
-            <button className="btn-secondary" onClick={handleDownload} title="Descargar el trazado anterior">
-              <Download size={16} />
+          {svgContent && !isProcessing && (
+            <button className="btn-secondary btn-icon" onClick={() => runAction('save')} disabled={!!busyAction}
+              aria-label="Guardar SVG y PDF" title="Guardar SVG y PDF">
+              {busyAction === 'save' ? <Loader2 className="spinner" size={16} /> : <Download size={16} />}
             </button>
           )}
-          <button className="btn-secondary" onClick={isProcessing ? cancelProcessing : resetState}>
-            Cancelar
-          </button>
+          {!isProcessing && (
+            <button className="btn-secondary btn-icon" onClick={resetState} aria-label="Empezar con otra imagen" title="Otra imagen">
+              <RotateCcw size={16} />
+            </button>
+          )}
         </div>
       )}
     </div>

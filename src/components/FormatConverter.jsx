@@ -162,7 +162,7 @@ export default function FormatConverter() {
   return (
     <div className="tool-workspace">
       <div className="tool-workspace-header">
-        <h2>Converter</h2>
+        <h2>Convertir formato</h2>
         <p>Convierte a PNG, JPEG, WEBP o PDF, con estimación de peso.</p>
       </div>
 

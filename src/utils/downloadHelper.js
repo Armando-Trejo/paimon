@@ -216,3 +216,87 @@ export const shareFile = async (dataUrl, filename) => {
     }
   }
 };
+
+// ─── Varios archivos a la vez (SVG + PDF de un logo, p. ej.) ─────────────────
+
+/** Blob → base64 sin el prefijo data:. */
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1]);
+    r.onerror = reject;
+    r.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Abre el menú de compartir del sistema con VARIOS archivos (WhatsApp, Gmail,
+ * Drive…). Es la acción principal del caso «el cliente pide su logo en SVG y
+ * PDF»: antes había que guardar cada formato, salir a la galería y adjuntarlos
+ * uno por uno.
+ *
+ * @param {{blob: Blob, name: string}[]} files
+ * @param {string} [title]
+ * @returns {Promise<boolean>} false si el usuario canceló o no se pudo
+ */
+export async function shareFiles(files, title = 'Archivos de Paimon') {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const uris = [];
+      for (const f of files) {
+        const res = await Filesystem.writeFile({
+          path: `share/${f.name}`,
+          data: await blobToBase64(f.blob),
+          directory: Directory.Cache,
+          recursive: true,
+        });
+        uris.push(res.uri);
+      }
+      await Share.share({ title, files: uris, dialogTitle: 'Enviar con…' });
+      return true;
+    } catch (e) {
+      // Cerrar el menú sin elegir no es un error que haya que contar.
+      if (!/cancel/i.test(String(e?.message))) {
+        console.error('Share error:', e);
+        showWebToast('No se pudo abrir el menú de compartir.');
+      }
+      return false;
+    }
+  }
+  const asFiles = files.map((f) => new File([f.blob], f.name, { type: f.blob.type }));
+  if (navigator.canShare?.({ files: asFiles })) {
+    try { await navigator.share({ title, files: asFiles }); return true; } catch { return false; }
+  }
+  // Escritorio sin Web Share: se descargan.
+  for (const f of files) {
+    const url = URL.createObjectURL(f.blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+  showWebToast(`Descargados: ${files.map((f) => f.name).join(', ')}`);
+  return true;
+}
+
+/**
+ * Guarda varios archivos de una vez (Descargas › Paimon para SVG/PDF,
+ * Galería › Paimon para imágenes) y avisa una sola vez.
+ * @param {{blob: Blob, name: string}[]} files
+ */
+export async function saveFiles(files) {
+  if (!Capacitor.isNativePlatform()) return shareFiles(files);
+  const places = new Set();
+  for (const f of files) {
+    const data = await blobToBase64(f.blob);
+    try {
+      const res = await GallerySaver.save({ data, filename: f.name, mimeType: f.blob.type || 'application/octet-stream' });
+      places.add(res.location);
+    } catch {
+      await Filesystem.writeFile({ path: `Paimon/${f.name}`, data, directory: Directory.Documents, recursive: true });
+      places.add('Documentos › Paimon');
+    }
+  }
+  showWebToast(`Guardado en ${[...places].join(' y ')}`);
+  return true;
+}

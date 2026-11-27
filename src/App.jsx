@@ -1,7 +1,7 @@
-import { useState, useEffect, Suspense, useCallback } from 'react';
+import { useState, useEffect, Suspense, useCallback, useRef } from 'react';
 import { Sun, Moon, ChevronLeft, Loader2 } from 'lucide-react';
 import { App as CapacitorApp } from '@capacitor/app';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import './index.css';
 
 import Dashboard from './components/Dashboard';
@@ -11,8 +11,8 @@ import RecentFiles from './components/RecentFiles';
 import Settings from './components/Settings';
 import BottomNav from './components/BottomNav';
 import Sheet from './components/Sheet';
-import AnimatedLogo from './components/AnimatedLogo';
 import ErrorBoundary from './components/ErrorBoundary';
+import ActionPicker from './components/ActionPicker';
 import { useWorkspace } from './workspace/context';
 
 /* Las herramientas se cargan bajo demanda (cada una es su propio chunk: con
@@ -21,6 +21,17 @@ import { useWorkspace } from './workspace/context';
    `toolCatalog.js`, que es el único sitio donde se registra una herramienta. */
 
 const VIEW_TITLES = { recent: 'Recientes', settings: 'Ajustes' };
+
+/* Plugin nativo propio (IncomingSharePlugin.java): imágenes que llegan por
+   «Compartir → Paimon» desde WhatsApp, Galería, Gmail… */
+const IncomingShare = registerPlugin('IncomingShare');
+
+function base64ToFile({ data, mimeType, name }) {
+  const bin = atob(data);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new File([bytes], name || 'imagen.jpg', { type: mimeType || 'image/jpeg' });
+}
 
 /* ─── TÍTULO GRANDE ────────────────────────────────────────────────────────
    Cada pantalla mostraba su nombre DOS veces: pequeño en el header y grande
@@ -86,26 +97,8 @@ function ToolFallback() {
   );
 }
 
-/* ─── SPLASH ───────────────────────────────────────────────────────────────
-   1,2 s. Antes eran 3,4 s encima de los 2 s del splash nativo de Capacitor:
-   hasta 5,4 s mirando un logo antes de poder tocar nada.                   */
-function SplashScreen({ onFinish }) {
-  useEffect(() => {
-    const t = setTimeout(onFinish, 1200);
-    return () => clearTimeout(t);
-  }, [onFinish]);
-
-  return (
-    <div className="splash-screen splash-exit" aria-hidden="true">
-      <div className="splash-logo-container"><AnimatedLogo /></div>
-      <span className="splash-name">Design Assistant</span>
-    </div>
-  );
-}
-
 /* ─── APP ─── */
 export default function App() {
-  const [showSplash, setShowSplash] = useState(true);
   const [theme, setTheme]           = useState(() => localStorage.getItem('paimon_theme') || 'dark');
   const [toolsOpen, setToolsOpen]   = useState(false);        // hoja del FAB
 
@@ -113,7 +106,27 @@ export default function App() {
      desde el dashboard empieza de cero, pero saltar con «Continuar en» conserva
      la imagen y el rastro de pasos. Separarlo del estado local de App es lo que
      permite que una herramienta entregue su resultado a otra. */
-  const { view, activeTool, openTool, navigate, goBack } = useWorkspace();
+  const { view, activeTool, openTool, openWithFile, navigate, goBack } = useWorkspace();
+
+  /* Imagen que llegó antes que la herramienta: se pregunta qué hacer con ella. */
+  const [incoming, setIncoming] = useState(null);
+  const fabInputRef = useRef(null);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    const pull = () => IncomingShare.getPending()
+      .then(({ files }) => { if (files?.length) setIncoming(base64ToFile(files[0])); })
+      .catch(() => {});
+    pull();
+    const sub = IncomingShare.addListener('received', pull);
+    return () => { sub.then?.((l) => l.remove()); };
+  }, []);
+
+  const pickAction = useCallback((toolId) => {
+    const file = incoming;
+    setIncoming(null);
+    if (file) openWithFile(toolId, file);
+  }, [incoming, openWithFile]);
 
   /* Persist theme + sync StatusBar */
   useEffect(() => {
@@ -135,12 +148,13 @@ export default function App() {
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     const listener = CapacitorApp.addListener('backButton', () => {
-      if (toolsOpen)                       setToolsOpen(false);
+      if (incoming)                        setIncoming(null);
+      else if (toolsOpen)                  setToolsOpen(false);
       else if (activeTool || view !== 'home') goBack();
       else                                 CapacitorApp.exitApp();
     });
     return () => { listener.then(l => l.remove()); };
-  }, [activeTool, view, toolsOpen, goBack]);
+  }, [activeTool, view, toolsOpen, incoming, goBack]);
 
   const toggleTheme = () => setTheme(p => (p === 'dark' ? 'light' : 'dark'));
 
@@ -162,7 +176,6 @@ export default function App() {
 
   return (
     <>
-      {showSplash && <SplashScreen onFinish={() => setShowSplash(false)} />}
 
       <div className="neon-background" aria-hidden="true" />
 
@@ -213,6 +226,7 @@ export default function App() {
               onSelectTool={startFresh}
               onPreloadTool={preloadTool}
               onViewRecent={() => navigate('recent')}
+              onImage={setIncoming}
             />
           )}
         </ErrorBoundary>
@@ -224,9 +238,13 @@ export default function App() {
       {!activeTool && (
         <>
           <div className="nav-scrim" aria-hidden="true" />
-          <BottomNav view={view} onNavigate={navigate} onOpenTools={() => setToolsOpen(true)} />
+          <BottomNav view={view} onNavigate={navigate} onOpenTools={() => fabInputRef.current?.click()} />
+          <input ref={fabInputRef} type="file" accept="image/*" className="hidden-input"
+            onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) setIncoming(f); }} />
         </>
       )}
+
+      <ActionPicker file={incoming} onPick={pickAction} onClose={() => setIncoming(null)} />
 
       {/* ─── Selector rápido de herramienta (FAB) ─── */}
       <Sheet open={toolsOpen} title="Herramientas" onClose={() => setToolsOpen(false)}>
