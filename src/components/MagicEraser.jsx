@@ -5,7 +5,7 @@ import { removeBackground, BG_MODELS, getModelBadgeLabels, getAvailableModels, g
 import { getModelsCacheStatus, isMeteredConnection, CONFIRM_DOWNLOAD_MB } from '../engine/modelCache';
 import { isAbortError } from '../engine/abort';
 import { createClickSegmenter } from '../engine/clickSegment';
-import { guideFromRgba, guidedFilter } from '../engine/matting';
+import { guideFromRgba, guidedFilter, estimateBackgroundMap, decontaminateStrip } from '../engine/matting';
 import { useCanvasGestures } from '../utils/useCanvasGestures';
 import { tapLight, tapMedium, notifySuccess, notifyError } from '../utils/haptics';
 import OfflineModels from './OfflineModels';
@@ -61,7 +61,7 @@ export default function MagicEraser() {
   const [progressPercent, setProgressPercent] = useState(0);
   const [progressPhaseText, setProgressPhaseText] = useState('');
   const [error, setError]                     = useState(null);
-  const [modelId, setModelId]                 = useState('general');
+  const [modelId, setModelId]                 = useState('max');   // calidad primero (ver BG_MODELS.max)
   const [featherEdges, setFeatherEdges]       = useState(true);
   const [bgFill, setBgFill]                   = useState('transparent'); // 'transparent' | hex
   const [showComparison, setShowComparison]   = useState(false);
@@ -658,6 +658,52 @@ export default function MagicEraser() {
    * edición se escala al vuelo y se aplica sobre la imagen sin comprimir.
    * (Antes se exportaba a la resolución del lienzo, ya reducida.)
    */
+  /**
+   * Quita del borde el color del fondo original, a resolución completa.
+   *
+   * Sin esto, el píxel semitransparente del borde conserva la mezcla con el
+   * fondo viejo: un recorte hecho sobre pared blanca y pegado sobre negro
+   * deja una orla clara (y al revés). El refinado ya lo corregía, pero solo en
+   * la vista previa: la exportación recompone desde el original y lo perdía.
+   *
+   * El color de fondo se estima a resolución de edición (barato) y se aplica
+   * al original por franjas de 256 filas, para no duplicar en memoria una
+   * foto de 12 MP.
+   */
+  const decontaminateFullRes = (cctx, W, H) => {
+    const base = baseRef.current;
+    const mask = maskRef.current;
+    if (!base || !mask) return;
+    try {
+      const ew = mask.width, eh = mask.height;
+      const baseData = base.getContext('2d').getImageData(0, 0, ew, eh).data;
+      const maskData = mask.getContext('2d').getImageData(0, 0, ew, eh).data;
+      const a = new Uint8ClampedArray(ew * eh);
+      for (let i = 0; i < a.length; i++) a[i] = maskData[i * 4 + 3];
+      const radius = 3;
+      const map = estimateBackgroundMap(baseData, a, ew, eh, radius);
+
+      const STRIP = 256;
+      const strip = document.createElement('canvas');
+      strip.width = W; strip.height = STRIP;
+      const sctx = strip.getContext('2d', { willReadFrequently: true });
+      for (let y0 = 0; y0 < H; y0 += STRIP) {
+        const rows = Math.min(STRIP, H - y0);
+        sctx.clearRect(0, 0, W, STRIP);
+        sctx.drawImage(mask, 0, 0, ew, eh, 0, -y0, W, H);
+        const mStrip = sctx.getImageData(0, 0, W, rows).data;
+        const img = cctx.getImageData(0, y0, W, rows);
+        if (decontaminateStrip(img.data, mStrip, W, y0, rows, H, map, ew, eh)) {
+          cctx.putImageData(img, 0, y0);
+        }
+      }
+    } catch (err) {
+      /* Si falta memoria se exporta sin descontaminar: peor borde, pero el
+         usuario no pierde el recorte. */
+      console.warn('[eraser] descontaminación omitida:', err?.message);
+    }
+  };
+
   const renderComposited = () => {
     const orig = origFullRef.current;
     const mask = maskRef.current;
@@ -668,8 +714,9 @@ export default function MagicEraser() {
 
     const cut = document.createElement('canvas');
     cut.width = W; cut.height = H;
-    const cctx = cut.getContext('2d');
+    const cctx = cut.getContext('2d', { willReadFrequently: true });
     cctx.drawImage(orig, 0, 0, W, H);
+    decontaminateFullRes(cctx, W, H);
     cctx.globalCompositeOperation = 'destination-in';
     cctx.drawImage(mask, 0, 0, W, H);
     cctx.globalCompositeOperation = 'source-over';

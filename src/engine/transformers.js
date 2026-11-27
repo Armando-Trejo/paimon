@@ -34,6 +34,9 @@ import ortWasmUrl from 'onnxruntime-web-dist/ort-wasm-simd-threaded.asyncify.was
 
 let _transformers = null;
 
+/* Interruptor para comparar con y sin Worker (?proxy=0 en la URL). */
+const PROXY_WASM = typeof location === 'undefined' || new URLSearchParams(location.search).get('proxy') !== '0';
+
 /** Safari usa un build de ORT distinto que no empaquetamos. */
 function isSafari() {
   if (typeof navigator === 'undefined') return false;
@@ -57,6 +60,10 @@ export async function getTransformers() {
     if (wasm && !isSafari()) {
       wasm.wasmPaths = { wasm: new URL(ortWasmUrl, document.baseURI).href };
     }
+    /* La inferencia en CPU corre en un Worker, no en el hilo de la interfaz.
+       Sin esto, los ~11 s de ISNet congelaban la pantalla entera: ni la barra
+       de progreso se pintaba ni respondía «Cancelar». */
+    if (wasm && PROXY_WASM) wasm.proxy = true;
   } catch {
     /* Si la forma de `env` cambia, seguimos con los valores por defecto. */
   }

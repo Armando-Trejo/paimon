@@ -123,6 +123,114 @@ function fitInput(img) {
   return c;
 }
 
+/** Pasa una imagen o canvas a un canvas propio (para leer y escribir píxeles). */
+function toCanvas(src) {
+  const w = src.naturalWidth || src.width, h = src.naturalHeight || src.height;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  c.getContext('2d', { willReadFrequently: true }).drawImage(src, 0, 0);
+  return c;
+}
+
+/**
+ * Separa la transparencia antes de escalar.
+ *
+ * ESRGAN trabaja en RGB: con un PNG recortado, lo transparente llegaba como
+ * negro y el recorte escalado salía sobre fondo negro — justo en el flujo
+ * «Magic Eraser → Continuar en Upscaler», que es el que la app sugiere.
+ *
+ * Los píxeles transparentes de un recorte suelen guardar RGB = 0. Si se le
+ * pasan así a la red, el negro se «cuela» por convolución en el borde y deja
+ * una orla oscura. Por eso antes se sangra el color del borde hacia fuera
+ * (varias pasadas de dilatación) y la imagen va opaca a la red.
+ *
+ * @returns {null | {rgb: HTMLCanvasElement, alpha: HTMLCanvasElement}}
+ *          null si la imagen no tiene transparencia.
+ */
+function splitAlpha(src) {
+  const c = toCanvas(src);
+  const { width: w, height: h } = c;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  const img = ctx.getImageData(0, 0, w, h);
+  const d = img.data;
+  const n = w * h;
+
+  let transparent = 0;
+  for (let i = 3; i < d.length; i += 4) if (d[i] < 250) transparent++;
+  if (transparent < n * 0.001) return null;
+
+  // Canal alfa aparte, como imagen en gris opaca (así el escalado del canvas
+  // lo interpola sin premultiplicar).
+  const alpha = document.createElement('canvas');
+  alpha.width = w; alpha.height = h;
+  const actx = alpha.getContext('2d');
+  const aImg = actx.createImageData(w, h);
+  for (let i = 0; i < n; i++) {
+    const a = d[i * 4 + 3];
+    aImg.data[i * 4] = aImg.data[i * 4 + 1] = aImg.data[i * 4 + 2] = a;
+    aImg.data[i * 4 + 3] = 255;
+  }
+  actx.putImageData(aImg, 0, 0);
+
+  // Sangrado: cada pasada da a los píxeles casi transparentes el color medio
+  // de sus vecinos ya «con color». 8 pasadas cubren de sobra el radio de
+  // influencia de la red en el borde.
+  const known = new Uint8Array(n);
+  for (let i = 0; i < n; i++) known[i] = d[i * 4 + 3] >= 16 ? 1 : 0;
+  for (let pass = 0; pass < 8; pass++) {
+    const next = known.slice();
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (known[i]) continue;
+        let r = 0, g = 0, b = 0, k = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const yy = y + dy;
+          if (yy < 0 || yy >= h) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const xx = x + dx;
+            if (xx < 0 || xx >= w) continue;
+            const j = yy * w + xx;
+            if (!known[j]) continue;
+            r += d[j * 4]; g += d[j * 4 + 1]; b += d[j * 4 + 2]; k++;
+          }
+        }
+        if (k) {
+          d[i * 4] = r / k; d[i * 4 + 1] = g / k; d[i * 4 + 2] = b / k;
+          next[i] = 1;
+        }
+      }
+    }
+    known.set(next);
+  }
+  for (let i = 3; i < d.length; i += 4) d[i] = 255;
+  ctx.putImageData(img, 0, 0);
+  return { rgb: c, alpha };
+}
+
+/** Vuelve a unir el RGB escalado con el alfa escalado. */
+async function mergeAlpha(rgbUrl, alphaCanvas) {
+  const rgbImg = await loadImage(rgbUrl);
+  const W = rgbImg.naturalWidth, H = rgbImg.naturalHeight;
+  const out = document.createElement('canvas');
+  out.width = W; out.height = H;
+  const octx = out.getContext('2d', { willReadFrequently: true });
+
+  const aC = document.createElement('canvas');
+  aC.width = W; aC.height = H;
+  const actx = aC.getContext('2d', { willReadFrequently: true });
+  actx.imageSmoothingEnabled = true;
+  actx.imageSmoothingQuality = 'high';
+  actx.drawImage(alphaCanvas, 0, 0, W, H);
+  const aData = actx.getImageData(0, 0, W, H).data;
+
+  octx.drawImage(rgbImg, 0, 0);
+  const img = octx.getImageData(0, 0, W, H);
+  for (let i = 0; i < W * H; i++) img.data[i * 4 + 3] = aData[i * 4];
+  octx.putImageData(img, 0, 0);
+  return out.toDataURL('image/png');
+}
+
 async function loadImage(url) {
   const img = new Image();
   img.crossOrigin = 'anonymous';
@@ -148,7 +256,9 @@ export async function upscaleImage(sourceUrl, { modelId = 'default', onProgress,
   report(4, 'Cargando modelo IA…');
   throwIfAborted(signal);
   const upscaler = await getUpscaler(modelId);
-  const img = fitInput(await loadImage(sourceUrl));
+  const fitted = fitInput(await loadImage(sourceUrl));
+  const split = splitAlpha(fitted);
+  const img = split ? split.rgb : fitted;
   const patchSize = pickPatchSize(backend);
 
   report(6, 'Reconstruyendo píxeles…');
@@ -163,9 +273,11 @@ export async function upscaleImage(sourceUrl, { modelId = 'default', onProgress,
     progress: (pct) => report(Math.max(6, Math.round(pct * 100)), 'Aumentando resolución…'),
   });
 
-  const resImg = await loadImage(upscaled);
+  throwIfAborted(signal);
+  const url = split ? await mergeAlpha(upscaled, split.alpha) : upscaled;
+  const resImg = await loadImage(url);
   report(100, 'Listo');
-  return { url: upscaled, width: resImg.naturalWidth, height: resImg.naturalHeight };
+  return { url, width: resImg.naturalWidth, height: resImg.naturalHeight };
 }
 
 /** Libera las instancias cargadas. */

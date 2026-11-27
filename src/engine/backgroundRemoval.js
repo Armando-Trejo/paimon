@@ -22,7 +22,7 @@
 import { detectBackend, pickDtype } from './device';
 import { getTransformers, downloadProgress } from './transformers';
 import { throwIfAborted } from './abort';
-import { refineAlpha } from './matting';
+import { refineAlpha, combineWithGuide } from './matting';
 import { fetchModelBytes } from './modelCache';
 
 // Catálogo de modelos de recorte.
@@ -34,6 +34,44 @@ import { fetchModelBytes } from './modelCache';
 // `dtypes` lista SOLO las variantes que existen en el repo. `sizeMB` da el peso
 // real de cada una, para poder avisar antes de descargar.
 export const BG_MODELS = {
+  max: {
+    id: 'max',
+    label: 'Máxima',
+    desc: 'ISNet + BiRefNet juntos: BiRefNet decide qué es la figura (sin huecos ni restos) e ISNet dibuja el borde fino.',
+    badgeCls: 'badge-ai',
+    /* El estado «descargado» se mide por el modelo que se añade; ISNet es el
+       mismo de «General». */
+    hfModel: 'studioludens/birefnet-lite-512',
+    revision: '962e67969ec6acec9c19fab76acee4f5e22e990c',
+    license: 'MIT',
+    runner: 'onnx',
+    /* Modelo base: ISNet 1024² (bordes). Comparado en 6 fotos reales contra
+       BiRefNet Lite 512² por separado y combinados: ISNet conserva más pelo,
+       BiRefNet acierta más en QUÉ es la figura (estantería de plantas
+       completa, sin el suelo bajo un tigre). La combinación gana en todas. */
+    onnxUrl: 'https://huggingface.co/xrds/isnet-general-onnx-int8/resolve/71eff2372ec9c8edbc6ca637ded591423d23b65a/onnx/model_quantized.onnx',
+    inputSize: 1024,
+    mean: [0.5, 0.5, 0.5],
+    std: [1, 1, 1],
+    twoPass: false,
+    guide: {
+      // fp16 en disco (98 MB) con entrada float32: en CPU da lo mismo que el
+      // fp32 (diferencia máx. 0,004) con la mitad de descarga.
+      onnxUrls: [
+        'https://huggingface.co/studioludens/birefnet-lite-512/resolve/962e67969ec6acec9c19fab76acee4f5e22e990c/onnx/model_fp16.onnx',
+        'https://huggingface.co/studioludens/birefnet-lite-512/resolve/962e67969ec6acec9c19fab76acee4f5e22e990c/onnx/model.onnx',
+      ],
+      inputSize: 512,
+      mean: [0.485, 0.456, 0.406],
+      std: [0.229, 0.224, 0.225],
+      activation: 'sigmoid',
+    },
+    dtypes: ['fp16'],
+    // 98 MB de BiRefNet + 42 de ISNet si aún no está.
+    sizeMB: { fp16: 140 },
+    cpuCapable: true,
+  },
+
   general: {
     id: 'general',
     label: 'General',
@@ -281,16 +319,33 @@ const _sessions = new Map();
  * tanto la inferencia como la precarga (antes la precarga se saltaba el
  * desalojo y podía dejar dos sesiones vivas).
  */
-async function getOnnxSession(ort, cfg, onDownload) {
-  const cached = _sessions.get(cfg.onnxUrl);
+async function getOnnxSession(ort, cfg, onDownload, { url = cfg.onnxUrl, keep = [] } = {}) {
+  const cached = _sessions.get(url);
   if (cached) return cached;
-  for (const [url, old] of _sessions) {
-    if (url !== cfg.onnxUrl) { _sessions.delete(url); try { old.release?.(); } catch { /* noop */ } }
+  for (const [u, old] of _sessions) {
+    if (u !== url && !keep.includes(u)) { _sessions.delete(u); try { old.release?.(); } catch { /* noop */ } }
   }
-  const bytes = await fetchModelBytes(cfg.onnxUrl, onDownload);
+  const bytes = await fetchModelBytes(url, onDownload);
   const sess = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'] });
-  _sessions.set(cfg.onnxUrl, sess);
+  _sessions.set(url, sess);
   return sess;
+}
+
+/** Sesión del modelo guía, probando sus variantes en orden (fp16 → fp32). */
+const _brokenGuide = new Set();
+async function getGuideSession(ort, cfg, onDownload) {
+  let lastErr;
+  for (const url of cfg.guide.onnxUrls) {
+    if (_brokenGuide.has(url)) continue;
+    try {
+      return await getOnnxSession(ort, cfg, onDownload, { url, keep: [cfg.onnxUrl] });
+    } catch (err) {
+      console.warn('[bg] guía no carga:', url.split('/').pop(), err?.message);
+      _brokenGuide.add(url);
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('El modelo guía no carga en este dispositivo.');
 }
 
 /**
@@ -317,7 +372,11 @@ async function getOrt() {
 async function runOnnxModel(cfg, image, onProgress, signal) {
   const ort = await getOrt();
   /* La descarga (si la hay) ocupa el tramo 10–55 de la barra. */
-  const sess = await getOnnxSession(ort, cfg, (dl) => onProgress?.(10 + Math.round(dl * 0.45)));
+  const sess = await getOnnxSession(
+    ort, cfg,
+    (dl) => onProgress?.(10 + Math.round(dl * (cfg.guide ? 0.15 : 0.45))),
+    { keep: cfg.guide ? cfg.guide.onnxUrls : [] },
+  );
   onProgress?.(60);
 
   const S = cfg.inputSize;
@@ -338,6 +397,22 @@ async function runOnnxModel(cfg, image, onProgress, signal) {
 
      Solo compensa si el sujeto ocupa una parte del encuadre: si ya llena la
      foto, la segunda pasada vería lo mismo y sería tiempo tirado. */
+  if (cfg.guide) {
+    /* La guía se carga DESPUÉS de la pasada base: si no cabe en memoria, ya
+       hay un recorte válido (el de ISNet) que devolver. */
+    try {
+      const gSess = await getGuideSession(ort, cfg, (dl) => onProgress?.(25 + Math.round(dl * 0.3)));
+      onProgress?.(70);
+      throwIfAborted(signal);
+      const G = cfg.guide.inputSize;
+      const gMask = await infer(ort, gSess, cfg.guide, image, 0, 0, W, H, G);
+      throwIfAborted(signal);
+      return { mask: combineWithGuide(coarse, S, gMask, G), size: S, w: S, h: S };
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      console.warn('[bg] sin guía, se usa solo ISNet:', err?.message);
+    }
+  }
   if (cfg.twoPass === false) return { mask: coarse, size: S, w: S, h: S };
 
   const box = boundingBox(coarse, S, S, 0.5);
@@ -395,6 +470,14 @@ async function infer(ort, sess, cfg, image, sx, sy, sw, sh, S) {
   /* U²-Net emite SIETE salidas: la fusionada y seis de supervisión profunda.
      La primera es la buena; las otras son etapas intermedias peores. */
   const raw = res[sess.outputNames[0]].data;
+
+  // BiRefNet devuelve logits: sigmoide, no min-max (que convertiría la duda
+  // del modelo en transparencia).
+  if (cfg.activation === 'sigmoid') {
+    const m = new Float32Array(raw.length);
+    for (let i = 0; i < raw.length; i++) m[i] = 1 / (1 + Math.exp(-raw[i]));
+    return m;
+  }
 
   // Normalizar a 0..1: la salida no viene acotada.
   let min = Infinity, max = -Infinity;

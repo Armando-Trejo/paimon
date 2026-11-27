@@ -203,6 +203,135 @@ export function decontaminate(rgba, alpha, w, h, radius = 3) {
 function clamp255(v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
 /**
+ * Mapa del color de FONDO estimado alrededor de cada píxel, a la resolución
+ * de edición. Es la mitad de `decontaminate` separada para poder aplicarla
+ * después a otra resolución: la exportación recompone desde el original a
+ * tamaño completo, y descontaminar ahí entero (12 MP × varios Float64Array)
+ * no cabe en el WebView. Así se estima el fondo en la imagen pequeña y se
+ * corrige la grande por franjas.
+ *
+ * @param {Uint8ClampedArray} rgba   imagen a resolución de edición
+ * @param {Uint8ClampedArray|Float32Array} alpha  0..255 (Uint8) o 0..1 (Float)
+ * @returns {Float32Array}  6 canales por píxel: fondo (RGB) y figura (RGB)
+ *                           estimados; -1 donde no hay referencia cerca
+ */
+export function estimateBackgroundMap(rgba, alpha, w, h, radius = 3) {
+  const n = w * h;
+  const k = alpha instanceof Float32Array ? 1 : 1 / 255;
+  const bw = new Float32Array(n), br = new Float32Array(n);
+  const bg = new Float32Array(n), bb = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = 1 - alpha[i] * k;
+    bw[i] = t;
+    br[i] = rgba[i * 4] * t;
+    bg[i] = rgba[i * 4 + 1] * t;
+    bb[i] = rgba[i * 4 + 2] * t;
+  }
+  const iw = makeIntegral(bw, w, h);
+  const ir = makeIntegral(br, w, h);
+  const ig = makeIntegral(bg, w, h);
+  const ib = makeIntegral(bb, w, h);
+
+  /* Color de FIGURA cercano, con peso a²: dominan los píxeles opacos. Hace
+     falta además del despeje porque no todo el borde es mezcla: el modelo
+     deja también píxeles de fondo puro con alfa parcial (medido: el borde de
+     una figura roja sobre blanco salía RGB 242/205/207, rosa). A esos el
+     despeje los devuelve blancos —es su color real— y la orla sigue ahí.
+     Teñirlos con el color de la figura vecina la hace desaparecer. */
+  const fw = new Float32Array(n), fr = new Float32Array(n);
+  const fg = new Float32Array(n), fb = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = alpha[i] * k;
+    const t = a * a;
+    fw[i] = t;
+    fr[i] = rgba[i * 4] * t;
+    fg[i] = rgba[i * 4 + 1] * t;
+    fb[i] = rgba[i * 4 + 2] * t;
+  }
+  const jw = makeIntegral(fw, w, h);
+  const jr = makeIntegral(fr, w, h);
+  const jg = makeIntegral(fg, w, h);
+  const jb = makeIntegral(fb, w, h);
+  const fRadius = radius + 2;
+
+  const out = new Float32Array(n * 6).fill(-1);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const a = alpha[i] * k;
+      // Solo hace falta cerca del borde; el resto se queda en -1.
+      if (a <= 0.01 || a >= 0.99) continue;
+      const x0 = Math.max(0, x - radius), x1 = Math.min(w - 1, x + radius);
+      const y0 = Math.max(0, y - radius), y1 = Math.min(h - 1, y + radius);
+      const wSum = boxSum(iw, w, x0, y0, x1, y1);
+      if (wSum >= 0.5) {
+        out[i * 6]     = boxSum(ir, w, x0, y0, x1, y1) / wSum;
+        out[i * 6 + 1] = boxSum(ig, w, x0, y0, x1, y1) / wSum;
+        out[i * 6 + 2] = boxSum(ib, w, x0, y0, x1, y1) / wSum;
+      }
+      const fx0 = Math.max(0, x - fRadius), fx1 = Math.min(w - 1, x + fRadius);
+      const fy0 = Math.max(0, y - fRadius), fy1 = Math.min(h - 1, y + fRadius);
+      const fSum = boxSum(jw, w, fx0, fy0, fx1, fy1);
+      if (fSum >= 0.5) {
+        out[i * 6 + 3] = boxSum(jr, w, fx0, fy0, fx1, fy1) / fSum;
+        out[i * 6 + 4] = boxSum(jg, w, fx0, fy0, fx1, fy1) / fSum;
+        out[i * 6 + 5] = boxSum(jb, w, fx0, fy0, fx1, fy1) / fSum;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Aplica la descontaminación a una franja de la imagen a tamaño completo con
+ * el mapa de fondo de `estimateBackgroundMap` (vecino más cercano: el color
+ * de fondo varía despacio, no necesita más).
+ *
+ * @param {Uint8ClampedArray} rgba   franja RGBA a tamaño completo (se modifica)
+ * @param {Uint8ClampedArray} alpha  franja de la máscara, RGBA (se lee el canal A)
+ * @param {number} W       ancho completo
+ * @param {number} y0      primera fila de la franja en la imagen completa
+ * @param {number} rows    filas de la franja
+ * @param {number} H       alto completo
+ * @param {Float32Array} map  mapa de fondo a resolución de edición
+ * @param {number} mw      ancho del mapa
+ * @param {number} mh      alto del mapa
+ * @returns {number} píxeles corregidos
+ */
+export function decontaminateStrip(rgba, alpha, W, y0, rows, H, map, mw, mh) {
+  const sx = mw / W, sy = mh / H;
+  let fixed = 0;
+  for (let row = 0; row < rows; row++) {
+    const my = Math.min(mh - 1, Math.floor((y0 + row) * sy));
+    for (let x = 0; x < W; x++) {
+      const p = (row * W + x) * 4;
+      const a = alpha[p + 3] / 255;
+      if (a <= 0.02 || a >= 0.98) continue;
+      const m = (my * mw + Math.min(mw - 1, Math.floor(x * sx))) * 6;
+      const hasB = map[m] >= 0, hasF = map[m + 3] >= 0;
+      if (!hasB && !hasF) continue;
+      let r = rgba[p], g = rgba[p + 1], b = rgba[p + 2];
+      // 1) Despeje de la mezcla con el fondo (C = aF + (1-a)B).
+      if (hasB) {
+        const inv = 1 / Math.max(0.15, a);
+        r = clamp255((r - (1 - a) * map[m])     * inv);
+        g = clamp255((g - (1 - a) * map[m + 1]) * inv);
+        b = clamp255((b - (1 - a) * map[m + 2]) * inv);
+      }
+      // 2) Cuanto más transparente, más manda el color de la figura vecina.
+      if (hasF) {
+        r = r * a + map[m + 3] * (1 - a);
+        g = g * a + map[m + 4] * (1 - a);
+        b = b * a + map[m + 5] * (1 - a);
+      }
+      rgba[p] = r; rgba[p + 1] = g; rgba[p + 2] = b;
+      fixed++;
+    }
+  }
+  return fixed;
+}
+
+/**
  * Lleva a opaco el INTERIOR de la figura.
  *
  * La salida del modelo es una probabilidad, y se normaliza por min-max igual
@@ -367,5 +496,69 @@ export function refineAlpha(rgba, rawAlpha, w, h, { refine = true, scaleFactor =
 
   const out = new Uint8ClampedArray(n);
   for (let i = 0; i < n; i++) out[i] = alpha[i] * 255;
+  return out;
+}
+
+
+/**
+ * Une dos máscaras: la del modelo de BORDE (ISNet 1024²) y la del modelo
+ * GUÍA, que entiende mejor qué es la figura (BiRefNet 512²).
+ *
+ *   final = max( borde · zonaPermitida , interiorDeLaGuía )
+ *
+ *  - zonaPermitida: la figura de la guía dilatada ~2,4 % y suavizada. Borra
+ *    lo que ISNet marcó lejos de la figura (el suelo bajo un tigre).
+ *  - interiorDeLaGuía: la figura de la guía erosionada ~1,2 %. Rellena lo que
+ *    ISNet se dejó dentro (media estantería de plantas).
+ *  - El borde, que es lo que se ve, sigue siendo el de ISNet: la guía a 512²
+ *    lo dibuja más blando y pierde pelo.
+ *
+ * Probado en Python con los mismos .onnx sobre 6 fotos reales antes de
+ * integrarlo.
+ *
+ * @param {Float32Array} edge   máscara base S×S, 0..1
+ * @param {Float32Array} guide  máscara guía G×G, 0..1
+ * @returns {Float32Array}      S×S
+ */
+export function combineWithGuide(edge, S, guide, G) {
+  const n = S * S;
+  const bin = new Float32Array(n);
+  const k = (G - 1) / Math.max(1, S - 1);
+  for (let y = 0; y < S; y++) {
+    const fy = y * k, y0 = Math.floor(fy), y1 = Math.min(G - 1, y0 + 1), ty = fy - y0;
+    for (let x = 0; x < S; x++) {
+      const fx = x * k, x0 = Math.floor(fx), x1 = Math.min(G - 1, x0 + 1), tx = fx - x0;
+      const v = (guide[y0 * G + x0] * (1 - tx) + guide[y0 * G + x1] * tx) * (1 - ty)
+              + (guide[y1 * G + x0] * (1 - tx) + guide[y1 * G + x1] * tx) * ty;
+      bin[y * S + x] = v > 0.5 ? 1 : 0;
+    }
+  }
+  const ii = makeIntegral(bin, S, S);
+  const rDil = Math.round(S * 0.024), rEro = Math.round(S * 0.012), rBlur = Math.round(S * 0.008);
+  const allow = new Float32Array(n);
+  const inner = new Float32Array(n);
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const i = y * S + x;
+      let x0 = Math.max(0, x - rDil), x1 = Math.min(S - 1, x + rDil);
+      let y0 = Math.max(0, y - rDil), y1 = Math.min(S - 1, y + rDil);
+      allow[i] = boxSum(ii, S, x0, y0, x1, y1) > 0 ? 1 : 0;
+      x0 = Math.max(0, x - rEro); x1 = Math.min(S - 1, x + rEro);
+      y0 = Math.max(0, y - rEro); y1 = Math.min(S - 1, y + rEro);
+      inner[i] = boxSum(ii, S, x0, y0, x1, y1) >= (x1 - x0 + 1) * (y1 - y0 + 1) ? 1 : 0;
+    }
+  }
+  // Suavizado de la zona permitida: sin él, el corte deja una costura.
+  const ia = makeIntegral(allow, S, S);
+  const out = new Float32Array(n);
+  for (let y = 0; y < S; y++) {
+    const y0 = Math.max(0, y - rBlur), y1 = Math.min(S - 1, y + rBlur);
+    for (let x = 0; x < S; x++) {
+      const x0 = Math.max(0, x - rBlur), x1 = Math.min(S - 1, x + rBlur);
+      const a = boxSum(ia, S, x0, y0, x1, y1) / ((x1 - x0 + 1) * (y1 - y0 + 1));
+      const i = y * S + x;
+      out[i] = Math.max(edge[i] * a, inner[i]);
+    }
+  }
   return out;
 }
