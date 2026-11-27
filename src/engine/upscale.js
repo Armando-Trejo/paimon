@@ -24,6 +24,7 @@
 // ONNX no hay Swin2SR utilizable. Conviene reintentarlo al subir de versión
 // Transformers.js. Mientras tanto ESRGAN cuesta ~1,09 MB de bundle, pero
 // funciona, y un upscaler roto no vale nada por ligero que sea.
+// Sus pesos (1,5 MB) van dentro de la app: public/models/esrgan-slim-x2.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { detectBackend } from './device';
@@ -55,7 +56,9 @@ export async function getUpscaleBadgeLabels() {
  * rápido donde hay margen.
  */
 function pickPatchSize(backend) {
-  if (backend.webgpu) return 64;
+  /* TF.js corre sobre WebGL, no WebGPU: decidir por `webgpu` daba tiles de 64
+     a móviles sin margen. Solo un equipo con memoria de sobra los aguanta. */
+  if (!backend.isMobile && backend.deviceMemoryGB >= 8) return 64;
   if (backend.isMobile || backend.deviceMemoryGB <= 2) return 24;
   if (backend.deviceMemoryGB <= 4) return 32;
   return 48;
@@ -72,9 +75,52 @@ async function getUpscaler(modelId) {
     import('upscaler'),
     import('@upscalerjs/default-model'),
   ]);
-  const instance = new Upscaler({ model: defaultModel });
+  /* Con la definición tal cual, UpscalerJS baja model.json y los pesos de
+     jsDelivr/unpkg EN CADA ARRANQUE: el Upscaler nunca funcionó sin conexión
+     y dependía de dos CDN de terceros (que además la CSP ya no permite).
+     Los archivos van en public/models (1,5 MB, MIT) y se cargan del APK. */
+  const model = {
+    ...defaultModel,
+    path: new URL('./models/esrgan-slim-x2/model.json', document.baseURI).href,
+  };
+  const instance = new Upscaler({ model });
   _upscalers.set(modelId, instance);
   return instance;
+}
+
+/**
+ * Píxeles máximos de ENTRADA. Sin tope, una foto de 12 MP salía a 48 MP: pasa
+ * el límite de canvas del WebView (~16 MP en muchos Android), se queda sin
+ * memoria a mitad de los tiles y además genera un base64 de decenas de MB.
+ * Con 2 MP la salida 2× queda en 8 MP (p. ej. 3266×2450), de sobra para
+ * imprimir a carta o publicar en cualquier red.
+ */
+export const MAX_UPSCALE_INPUT_PX = 2_000_000;
+
+/**
+ * Tamaño de entrada efectivo (reducido si pasa del tope).
+ * `pointless`: la salida (entrada × 2 por lado = ×4 en píxeles) no superaría
+ * al original. Pasa a partir de 8 MP: «escalar» una foto de 12 MP devolvía
+ * una imagen MÁS PEQUEÑA que la que entró.
+ */
+export function plannedInputSize(w, h, scale = 2) {
+  const px = w * h;
+  if (!px || px <= MAX_UPSCALE_INPUT_PX) return { w, h, reduced: false, pointless: false };
+  const k = Math.sqrt(MAX_UPSCALE_INPUT_PX / px);
+  const out = MAX_UPSCALE_INPUT_PX * scale * scale;
+  return { w: Math.round(w * k), h: Math.round(h * k), reduced: true, pointless: out <= px };
+}
+
+/** Reduce la imagen al tope de entrada; si ya cabe, la devuelve tal cual. */
+function fitInput(img) {
+  const { w, h, reduced } = plannedInputSize(img.naturalWidth, img.naturalHeight);
+  if (!reduced) return img;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, w, h);
+  return c;
 }
 
 async function loadImage(url) {
@@ -102,7 +148,7 @@ export async function upscaleImage(sourceUrl, { modelId = 'default', onProgress,
   report(4, 'Cargando modelo IA…');
   throwIfAborted(signal);
   const upscaler = await getUpscaler(modelId);
-  const img = await loadImage(sourceUrl);
+  const img = fitInput(await loadImage(sourceUrl));
   const patchSize = pickPatchSize(backend);
 
   report(6, 'Reconstruyendo píxeles…');

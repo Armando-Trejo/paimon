@@ -2,7 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -32,27 +34,18 @@
         </provider>
     </application>
 
-    <!-- Internet (required for AI models) -->
+    <!-- Internet: solo para descargar los modelos de IA la primera vez. -->
     <uses-permission android:name="android.permission.INTERNET" />
-
-    <!-- Notifications (Android 13+) -->
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Vibración de los toques (haptics). -->
     <uses-permission android:name="android.permission.VIBRATE" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
-    <!-- Storage — Android <= 9 -->
+    <!-- Guardar en Documentos solo en Android 9 o menos. Desde Android 10 se
+         guarda por MediaStore, que no necesita permiso para lo que crea la app.
+         Elegir fotos usa el selector del sistema: tampoco pide permiso, así
+         que NO se declara READ_MEDIA_IMAGES (Google Play lo restringe). -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28"
         tools:ignore="ScopedStorage" />
-    <uses-permission
-        android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" />
-
-    <!-- Media access — Android 13+ (replaces READ_EXTERNAL_STORAGE) -->
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-
-    <!-- Wake lock for long AI processing -->
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
 </manifest>

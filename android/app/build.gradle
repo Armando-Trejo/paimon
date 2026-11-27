@@ -7,13 +7,27 @@ android {
         applicationId "com.maindsoft.paimon"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 6
-        versionName "1.6"
+        versionCode 7
+        versionName "1.7"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    /* Firma de producción. Los datos NO viven en el repo: los pone en el
+       entorno scripts/build-release.ps1, que los lee de la bóveda local.
+       Sin esas variables el release sale sin firmar (y no se puede instalar). */
+    signingConfigs {
+        release {
+            def ks = System.getenv("PAIMON_KEYSTORE")
+            if (ks) {
+                storeFile file(ks)
+                storePassword System.getenv("PAIMON_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("PAIMON_KEY_ALIAS") ?: "paimon"
+                keyPassword System.getenv("PAIMON_KEYSTORE_PASSWORD")
+            }
         }
     }
     buildTypes {
@@ -23,6 +37,7 @@ android {
             versionNameSuffix "-dev"
         }
         release {
+            if (System.getenv("PAIMON_KEYSTORE")) signingConfig signingConfigs.release
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }

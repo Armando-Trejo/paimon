@@ -1,8 +1,10 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Filesystem, Directory } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
-import { Toast } from '@capacitor/toast';
-import { LocalNotifications } from '@capacitor/local-notifications';
+
+/* Plugin nativo propio (android/.../GallerySaverPlugin.java): guarda por
+   MediaStore en Imágenes/Paimon o Descargas/Paimon. */
+const GallerySaver = registerPlugin('GallerySaver');
 import { addRecentFile } from './recentFiles';
 
 // ─── Web toast fallback ───────────────────────────────────────────────────────
@@ -12,14 +14,22 @@ const showWebToast = (message, durationMs = 3500) => {
   const toast = document.createElement('div');
   toast.id = 'paimon-toast';
   toast.style.cssText = [
-    'position:fixed;bottom:30px;left:50%;transform:translateX(-50%);',
+    // Por encima de la barra de acción inferior (antes la tapaba).
+    'position:fixed;bottom:calc(104px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);',
     'background:rgba(20,20,30,0.93);color:#fff;padding:12px 22px;',
     'border-radius:24px;z-index:99999;font-size:14px;font-weight:500;',
     'box-shadow:0 10px 30px rgba(0,0,0,0.55);border:1px solid rgba(168,85,247,0.25);',
     'transition:opacity 0.3s ease;white-space:nowrap;pointer-events:none;',
     'display:flex;align-items:center;gap:8px;',
   ].join('');
-  toast.innerHTML = `<span style="font-size:16px">✅</span><span>${message}</span>`;
+  /* textContent, no innerHTML: el mensaje lleva nombres de archivo y textos de
+     error, que no deben interpretarse como HTML. */
+  const icon = document.createElement('span');
+  icon.style.fontSize = '16px';
+  icon.textContent = '✅';
+  const text = document.createElement('span');
+  text.textContent = message;
+  toast.append(icon, text);
   document.body.appendChild(toast);
   setTimeout(() => {
     toast.style.opacity = '0';
@@ -100,42 +110,6 @@ export async function compressImageIfNeeded(sourceUrl, maxSide = 1200, quality =
   });
 }
 
-// ─── Schedule a file-open notification ───────────────────────────────────────
-async function scheduleFileNotification(filename) {
-  try {
-    const permResult = await LocalNotifications.requestPermissions();
-    if (permResult.display !== 'granted') return;
-
-    const notifId = Math.floor((Date.now() / 1000) % 2147483647);
-
-    await LocalNotifications.registerActionTypes({
-      types: [
-        {
-          id: 'FILE_SAVED',
-          actions: [
-            { id: 'view', title: 'Ver archivo' },
-          ],
-        },
-      ],
-    });
-
-    await LocalNotifications.schedule({
-      notifications: [
-        {
-          title: '📁 Imagen Guardada — Paimon',
-          body: `${filename} guardado en la carpeta Paimon`,
-          id: notifId,
-          actionTypeId: 'FILE_SAVED',
-          schedule: { at: new Date(Date.now() + 800) },
-          smallIcon: 'ic_stat_icon_config_sample',
-        },
-      ],
-    });
-  } catch (err) {
-    console.log('Notification scheduling failed:', err);
-  }
-}
-
 // ─── Main download/save helper ────────────────────────────────────────────────
 /**
  * Save a file natively (Android) or via browser download.
@@ -159,47 +133,34 @@ export const downloadAndSaveFile = async (dataUrl, filename, mimeType = 'image/p
         base64Data = dataUrl.split(',')[1];
       }
 
-      // Try Pictures/Paimon (visible in Gallery), fallback to Cache
-      let saveDir   = Directory.External;
-      let savePath  = `Pictures/Paimon/${filename}`;
-      let savedOk   = false;
-
+      /* 1) Galería por MediaStore (Android 10+). Es lo que el usuario espera
+            de «Guardar»: antes el archivo acababa en Android/data/…, invisible
+            para la galería y borrado al desinstalar. */
+      let location = null;
       try {
-        await Filesystem.writeFile({
-          path: savePath,
-          data: base64Data,
-          directory: saveDir,
-          recursive: true,
-        });
-        savedOk = true;
+        const res = await GallerySaver.save({ data: base64Data, filename, mimeType });
+        location = res.location;
       } catch {
-        // Scoped-storage fallback: use Documents then Cache
+        /* 2) Android 9 o menos, o MediaStore falló: Documentos/Paimon. */
         try {
-          savePath = `Paimon/${filename}`;
           await Filesystem.writeFile({
-            path: savePath,
+            path: `Paimon/${filename}`,
             data: base64Data,
             directory: Directory.Documents,
             recursive: true,
           });
-          savedOk = true;
+          location = 'Documentos › Paimon';
         } catch {
-          await Filesystem.writeFile({
-            path: filename,
-            data: base64Data,
-            directory: Directory.Cache,
-          });
-          savedOk = true;
+          /* 3) Último recurso: compartir, para que no se pierda el trabajo. */
+          await shareFile(dataUrl, filename);
+          return;
         }
       }
 
-      if (savedOk) {
-        showWebToast(`¡Guardado! ${filename}`);
-        // Native toast
-        await Toast.show({ text: `Imagen guardada: ${filename}`, duration: 'long' }).catch(() => {});
-        // System notification with action
-        await scheduleFileNotification(filename);
-      }
+      /* Un solo aviso. Antes eran tres a la vez —toast web, toast nativo y
+         una notificación que además pedía permiso en cada guardado y cuyo
+         botón «Ver archivo» no hacía nada—. */
+      showWebToast(`Guardado en ${location}`);
     } catch (e) {
       console.error('Native save error:', e);
       showWebToast(`Error al guardar: ${e.message ?? 'desconocido'}`);

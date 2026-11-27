@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { Download, Loader2, AlertTriangle, Columns2, Zap, ArrowRight } from 'lucide-react';
 import { downloadAndSaveFile } from '../utils/downloadHelper';
-import { upscaleImage, UPSCALE_MODELS, getUpscaleBadgeLabels } from '../engine/upscale';
+import { upscaleImage, UPSCALE_MODELS, getUpscaleBadgeLabels, plannedInputSize } from '../engine/upscale';
 import { isAbortError } from '../engine/abort';
 import UploadArea from './UploadArea';
 import ChipGroup from './ChipGroup';
@@ -186,6 +186,8 @@ export default function AIUpscaler() {
 
   const currentModelInfo = MODELS.find(m => m.id === selectedModel);
 
+  const planned = origDims ? plannedInputSize(origDims.w, origDims.h, currentModelInfo?.scale || 2) : null;
+
   return (
     <div className="tool-workspace">
       <div className="tool-workspace-header">
@@ -224,9 +226,23 @@ export default function AIUpscaler() {
                 <div className="image-info-item" style={{ color: 'var(--c-accent-2)', fontWeight: 700 }}>
                   {resultDims
                     ? `${humanizePx(resultDims.w, resultDims.h)} (${currentModelInfo?.scale}×)`
-                    : `≈ ${humanizePx(origDims.w * (currentModelInfo?.scale || 2), origDims.h * (currentModelInfo?.scale || 2))} (${currentModelInfo?.scale}×)`}
+                    : planned?.pointless
+                      ? 'Ya tiene resolución de sobra'
+                      : `≈ ${humanizePx(planned.w * (currentModelInfo?.scale || 2), planned.h * (currentModelInfo?.scale || 2))} (${currentModelInfo?.scale}×)`}
                 </div>
               </div>
+            )}
+            {planned?.pointless && !resultDims ? (
+              <p className="model-hidden-note">
+                Tu foto ya tiene {humanizePx(origDims.w, origDims.h)}: más de lo que este
+                escalador puede entregar en un teléfono (8 MP). No le hace falta. El
+                Upscaler sirve para fotos pequeñas, de hasta unos 2 MP.
+              </p>
+            ) : planned?.reduced && !resultDims && (
+              <p className="model-hidden-note">
+                Tu foto ya es grande: se escala a partir de {humanizePx(planned.w, planned.h)} para
+                que el teléfono no se quede sin memoria.
+              </p>
             )}
 
             {isProcessing && (
@@ -319,7 +335,7 @@ export default function AIUpscaler() {
               <Download size={17} /> Descargar resultado
             </button>
           ) : (
-            <button className="btn-primary btn-accent-blue" onClick={handleUpscale} disabled={isProcessing}>
+            <button className="btn-primary btn-accent-blue" onClick={handleUpscale} disabled={isProcessing || (planned?.pointless && !resultDims)}>
               {isProcessing
                 ? <><Loader2 className="spinner" size={17} /> Procesando…</>
                 : <><Zap size={17} /> Escalar con IA</>}

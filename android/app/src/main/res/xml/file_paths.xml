@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Solo lo que la app comparte: archivos temporales en su caché (Compartir) y
+     su carpeta de Documentos. Antes era `external-path path="."`, es decir,
+     TODO el almacenamiento del teléfono expuesto por el FileProvider. -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <external-path name="my_images" path="." />
-    <cache-path name="my_cache_images" path="." />
+    <cache-path name="paimon_cache" path="." />
+    <external-path name="paimon_documents" path="Documents/Paimon/" />
 </paths>

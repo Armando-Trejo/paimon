@@ -78,3 +78,75 @@ export async function getModelsCacheStatus(models) {
   );
   return Object.fromEntries(entries);
 }
+
+// ─── Descarga cacheada de un .onnx suelto ──────────────────────────────────
+//
+// Los modelos que no pasan por Transformers.js (ISNet, U²-Netp) se cargaban con
+// `InferenceSession.create(url)`, que solo usa la caché HTTP del WebView: no
+// retiene 42 MB de forma fiable, así que el modelo por defecto podía volver a
+// bajarse en cada arranque en frío, no funcionaba sin conexión y Ajustes lo
+// contaba siempre como «no descargado». Aquí se guarda en Cache Storage, igual
+// que hace Transformers.js con los suyos.
+
+const MODEL_CACHE = 'paimon-models-v1';
+
+/**
+ * Devuelve los bytes del modelo, desde la caché o descargándolo una vez.
+ * @param {string} url  URL fijada a un commit (no `main`).
+ * @param {(pct:number)=>void} [onDownload]  0..100, solo si hay descarga.
+ * @returns {Promise<Uint8Array>}
+ */
+export async function fetchModelBytes(url, onDownload) {
+  const cache = typeof caches !== 'undefined' ? await caches.open(MODEL_CACHE).catch(() => null) : null;
+
+  const hit = await cache?.match(url);
+  if (hit) return new Uint8Array(await hit.arrayBuffer());
+
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`No se pudo descargar el modelo (HTTP ${res.status}).`);
+
+  const total = Number(res.headers.get('content-length')) || 0;
+  let bytes;
+  if (res.body && total && onDownload) {
+    const reader = res.body.getReader();
+    bytes = new Uint8Array(total);
+    let loaded = 0, lastPct = -1;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (loaded + value.length > bytes.length) {
+        // content-length mintió (compresión): se crece el búfer.
+        const grown = new Uint8Array(Math.max(bytes.length * 2, loaded + value.length));
+        grown.set(bytes); bytes = grown;
+      }
+      bytes.set(value, loaded);
+      loaded += value.length;
+      const pct = Math.min(100, Math.round((loaded / total) * 100));
+      if (pct !== lastPct) { lastPct = pct; onDownload(pct); }
+    }
+    if (loaded !== bytes.length) bytes = bytes.slice(0, loaded);
+  } else {
+    bytes = new Uint8Array(await res.arrayBuffer());
+  }
+
+  // Si no cabe (cuota) se sigue sin caché: el usuario no debe perder el trabajo.
+  await cache?.put(url, new Response(bytes, {
+    headers: { 'content-type': 'application/octet-stream' },
+  })).catch(() => {});
+  return bytes;
+}
+
+/**
+ * ¿Conviene preguntar antes de descargar? Sí si la red es de datos móviles o
+ * el usuario activó el ahorro de datos. Donde el navegador no lo expone
+ * (`navigator.connection` no existe en todos), se asume que no: el aviso de
+ * tamaño sigue visible antes de tocar el botón.
+ */
+export function isMeteredConnection() {
+  const c = typeof navigator !== 'undefined' ? navigator.connection : null;
+  if (!c) return false;
+  return !!c.saveData || c.type === 'cellular';
+}
+
+/** Descargas por encima de esto se confirman en red medida. */
+export const CONFIRM_DOWNLOAD_MB = 10;

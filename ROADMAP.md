@@ -1134,3 +1134,21 @@ La confirmación tiene que venir de la foto real.
   - **Magic Eraser**: sugiere el modelo de recorte (Rápido/Alta Calidad) según el detalle de la imagen.
 - **Post-proceso de bordes (matting/feather)**: ya entregado en Fase 0.
 - **Pendiente Fase 2**: nuevos modelos de upscaling (Real-ESRGAN/Real-CUGAN) — requieren verificar el modelo y probar en dispositivo antes de integrarlos.
+
+---
+
+## 11. v1.7 — bloque 1: peso, datos, seguridad y guardado (27 nov 2026)
+
+- **APK de 21–29 MB a 13 MB.** El motor de recorte importaba `ort.all.bundle`, un segundo runtime ONNX que arrastraba el binario `jsep` (26 MB). Ahora usa el mismo build `webgpu` que Transformers.js. Fuera además 6,7 MB de PNG duplicados.
+- **ISNet y U²-Netp en Cache Storage** (`paimon-models-v1`): ya no dependen de la caché HTTP del WebView. El modelo por defecto funciona sin conexión y Ajustes lo cuenta bien.
+- **Aviso de descarga** la primera vez con el tamaño real, y confirmación con datos móviles o ahorro de datos por encima de 10 MB.
+- **Modelos fijados a un commit** de Hugging Face (`revision`).
+- **Upscaler:** entrada limitada a 2 MP; si la foto ya pasa de 8 MP se explica que no hace falta (antes devolvía una imagen MÁS PEQUEÑA). Los pesos de ESRGAN ahora van dentro de la app: antes se bajaban de jsDelivr/unpkg en cada arranque y nunca funcionó sin conexión.
+- **Guardar llega a la galería** (plugin nativo `GallerySaver`, MediaStore → Imágenes/Paimon; SVG/PDF → Descargas/Paimon). Antes iba a `Android/data/…`, invisible y borrado al desinstalar. Un solo aviso al guardar: fuera la notificación que pedía permiso cada vez.
+- **Seguridad:** CSP en el build (solo `self` + Hugging Face), `allowMixedContent: false`, permisos reducidos a INTERNET y VIBRATE (fuera READ_MEDIA_IMAGES, notificaciones, boot, wake lock), FileProvider acotado, sin copia de seguridad en la nube, toast sin `innerHTML`.
+- **Vibración:** el plugin haptics no estaba registrado en Android; ahora sí.
+- **Firma:** llave nueva de producción en la bóveda local (`paimon-release-key`); `scripts/build-release.ps1` la pasa a Gradle por variables de entorno.
+
+Verificado en teléfono (Android 16): recorte con ISNet descargado y cacheado, guardado en `Pictures/Paimon` visible en MediaStore, Upscaler sin red externa, sin errores de CSP en logcat.
+
+**Pendiente detectado:** el Upscaler pierde la transparencia (fondo negro) al escalar un recorte, justo el flujo «Magic Eraser → Continuar en Upscaler».

@@ -143,7 +143,7 @@ export default function Settings({ theme, onToggleTheme }) {
                 <Info size={15} /> Paimon Design Assistant
               </span>
               <span className="settings-row-desc">
-                Modelos BiRefNet (MIT), MODNet y Swin2SR (Apache-2.0).
+                ISNet, BiRefNet, BEN2 y ESRGAN (MIT); U²-Netp, MODNet y SlimSAM (Apache-2.0).
               </span>
             </span>
             <span className="settings-row-value">v{APP_VERSION}</span>

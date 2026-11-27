@@ -29,6 +29,42 @@ const { version } = JSON.parse(
   readFileSync(join(ROOT, 'package.json'), 'utf8')
 )
 
+/**
+ * Content-Security-Policy, solo en el build: el servidor de desarrollo inyecta
+ * scripts en línea (React Refresh) que la política bloquearía.
+ *
+ * - script-src: solo el bundle propio + 'wasm-unsafe-eval' para compilar el
+ *   WASM de ONNX Runtime y VTracer.
+ * - connect-src: la app solo habla con Hugging Face (descarga de modelos; el
+ *   CDN redirige a *.hf.co). Ningún otro dominio puede recibir datos.
+ * - img-src / worker-src con blob: y data: porque toda la edición vive en
+ *   object URLs locales.
+ */
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self' blob:",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self' data: blob: https://huggingface.co https://*.huggingface.co https://*.hf.co",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'none'",
+].join('; ')
+
+const cspPlugin = {
+  name: 'paimon-csp',
+  apply: 'build',
+  transformIndexHtml(html) {
+    return html.replace(
+      '<meta charset="UTF-8" />',
+      `<meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="${CSP}" />`
+    )
+  },
+}
+
 export default defineConfig({
   base: './',
   define: { __APP_VERSION__: JSON.stringify(version) },
@@ -36,7 +72,7 @@ export default defineConfig({
   // Vite no resuelve por su cuenta. El acompanante habitual
   // (vite-plugin-top-level-await) NO se usa: depende de rollup y Vite 8 va
   // sobre rolldown. Los navegadores objetivo soportan top-level await nativo.
-  plugins: [react(), wasm()],
+  plugins: [react(), wasm(), cspPlugin],
   resolve: {
     alias: ORT_ROOT ? { 'onnxruntime-web-dist': join(ORT_ROOT, 'dist') } : {},
   },

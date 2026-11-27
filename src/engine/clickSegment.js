@@ -24,6 +24,8 @@ import { getTransformers, downloadProgress } from './transformers';
 
 export const SAM_MODEL = {
   hfModel: 'Xenova/slimsam-77-uniform',
+  // Commit fijado: ver la nota de `revision` en backgroundRemoval.js.
+  revision: '5850ab45f587c112167512ffef949107115e26a0',
   license: 'Apache-2.0',
   dtypes: ['quantized', 'fp16', 'fp32'],
   // encoder + decoder sumados
@@ -144,9 +146,14 @@ async function loadSam(onProgress, forceDevice) {
       const model = await SamModel.from_pretrained(SAM_MODEL.hfModel, {
         device,
         dtype,
+        revision: SAM_MODEL.revision,
         progress_callback: downloadProgress(onProgress),
       });
-      const processor = await AutoProcessor.from_pretrained(SAM_MODEL.hfModel);
+      const processor = await AutoProcessor.from_pretrained(SAM_MODEL.hfModel, { revision: SAM_MODEL.revision });
+      /* Si una combinación anterior llegó a cargarse (p. ej. WebGPU y luego
+         falló al inferir), se libera antes de sustituirla: sobrescribir
+         `_cached` dejaba ese grafo vivo en memoria toda la sesión. */
+      if (_cached) { try { await _cached.model?.dispose?.(); } catch { /* noop */ } }
       _cached = { model, processor, key };
       return _cached;
     } catch (err) {

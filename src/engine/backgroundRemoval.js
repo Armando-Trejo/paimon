@@ -23,8 +23,13 @@ import { detectBackend, pickDtype } from './device';
 import { getTransformers, downloadProgress } from './transformers';
 import { throwIfAborted } from './abort';
 import { refineAlpha } from './matting';
+import { fetchModelBytes } from './modelCache';
 
 // Catálogo de modelos de recorte.
+//
+// `revision` fija el commit exacto del repo de Hugging Face: con `main`, si el
+// autor sube otra versión (o borra la que usamos) la app cambia sola sin pasar
+// por una release. Para actualizar un modelo se cambia el sha aquí, a propósito.
 //
 // `dtypes` lista SOLO las variantes que existen en el repo. `sizeMB` da el peso
 // real de cada una, para poder avisar antes de descargar.
@@ -35,9 +40,10 @@ export const BG_MODELS = {
     desc: 'ISNet a 1024² — el más exacto. Objetos, productos y personas.',
     badgeCls: 'badge-ai',
     hfModel: 'xrds/isnet-general-onnx-int8',
+    revision: '71eff2372ec9c8edbc6ca637ded591423d23b65a',
     license: 'MIT',
     runner: 'onnx',
-    onnxUrl: 'https://huggingface.co/xrds/isnet-general-onnx-int8/resolve/main/onnx/model_quantized.onnx',
+    onnxUrl: 'https://huggingface.co/xrds/isnet-general-onnx-int8/resolve/71eff2372ec9c8edbc6ca637ded591423d23b65a/onnx/model_quantized.onnx',
     /* 1024x1024: diez veces los píxeles de máscara de U²-Netp. Es lo que
        distingue un brazo fino recortado de uno completo.
        Y a diferencia de BiRefNet —que también trabaja a 1024² pero con un
@@ -61,6 +67,7 @@ export const BG_MODELS = {
     desc: 'U²-Netp — tres veces más rápido, con menos detalle en bordes finos.',
     badgeCls: 'badge-fast',
     hfModel: 'BritishWerewolf/U-2-Netp',
+    revision: '7112208dbac3a3642496c8d54e2f0f9bb3dc1dc8',
     license: 'Apache-2.0',
     /* No va por el pipeline de Transformers.js: la arquitectura `u2net` no
        está registrada («Unsupported model type») y su procesador tampoco
@@ -68,7 +75,7 @@ export const BG_MODELS = {
        ONNX Runtime directo, con el preprocesado escrito a mano — está todo
        documentado en el config del repo. */
     runner: 'onnx',
-    onnxUrl: 'https://huggingface.co/BritishWerewolf/U-2-Netp/resolve/main/onnx/model.onnx',
+    onnxUrl: 'https://huggingface.co/BritishWerewolf/U-2-Netp/resolve/7112208dbac3a3642496c8d54e2f0f9bb3dc1dc8/onnx/model.onnx',
     inputSize: 320,
     // Normalización ImageNet, la que declara su preprocessor_config.
     mean: [0.485, 0.456, 0.406],
@@ -88,6 +95,7 @@ export const BG_MODELS = {
     desc: 'MODNet — personas y retratos, ultraligero',
     badgeCls: 'badge-wasm',
     hfModel: 'Xenova/modnet',
+    revision: 'fa2fa546052fba4c08921230a26cc69a333fca12',
     license: 'Apache-2.0',
     // El único repo del catálogo con variantes cuantizadas: en gama baja
     // descarga 6,3 MB en lugar de 12,4.
@@ -106,6 +114,7 @@ export const BG_MODELS = {
     desc: 'BiRefNet Lite a 1024² — con GPU, detalle alto a buena velocidad.',
     badgeCls: 'badge-fast',
     hfModel: 'onnx-community/BiRefNet_lite-ONNX',
+    revision: 'de15b22ba131738a16dff04aab8bdf8dc32e3ac1',
     license: 'MIT',
     dtypes: ['fp16', 'fp32'],
     sizeMB: { fp16: 109, fp32: 214 },
@@ -121,6 +130,7 @@ export const BG_MODELS = {
     desc: 'BEN2 — máximo detalle en pelo y bordes finos',
     badgeCls: 'badge-ai',
     hfModel: 'onnx-community/BEN2-ONNX',
+    revision: 'c552aa82688edce09f0ac9d2e31ad53d9d629010',
     license: 'MIT',
     // BEN2 sustituye a BiRefNet completo: misma licencia MIT, mejor recorte y
     // 209 MB en lugar de 467 MB. El repo publica solo fp16.
@@ -225,6 +235,7 @@ async function loadPipeline(modelCfg, onProgress, forceDevice) {
   const opts = {
     device,            // 'webgpu' | 'wasm'
     dtype,
+    revision: modelCfg.revision || 'main',
     progress_callback: downloadProgress(onProgress),
   };
 
@@ -263,10 +274,38 @@ async function loadPipeline(modelCfg, onProgress, forceDevice) {
 /* Sesiones ONNX crudas: { url: InferenceSession } */
 const _sessions = new Map();
 
-/** Carga el runtime ONNX. `getTransformers` ya deja los wasmPaths locales. */
+/**
+ * Sesión ONNX de un modelo `runner: 'onnx'`, con el .onnx guardado en Cache
+ * Storage. Una sola sesión residente, igual que con los pipelines: ISNet pesa
+ * 42 MB y sumarlo a otro modelo ya cargado es la receta del bad_alloc. La usan
+ * tanto la inferencia como la precarga (antes la precarga se saltaba el
+ * desalojo y podía dejar dos sesiones vivas).
+ */
+async function getOnnxSession(ort, cfg, onDownload) {
+  const cached = _sessions.get(cfg.onnxUrl);
+  if (cached) return cached;
+  for (const [url, old] of _sessions) {
+    if (url !== cfg.onnxUrl) { _sessions.delete(url); try { old.release?.(); } catch { /* noop */ } }
+  }
+  const bytes = await fetchModelBytes(cfg.onnxUrl, onDownload);
+  const sess = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'] });
+  _sessions.set(cfg.onnxUrl, sess);
+  return sess;
+}
+
+/**
+ * Carga el runtime ONNX. `getTransformers` ya deja los wasmPaths locales.
+ *
+ * Tiene que ser EL MISMO build que importa Transformers.js
+ * (`onnxruntime-web/webgpu` → `ort.webgpu.bundle.min.mjs`). Antes se pedía
+ * `ort.all.bundle.min.mjs`, que es otro módulo con su propio glue y que apunta
+ * al binario `jsep` (26 MB) en lugar del `asyncify`: la APK pasó de 21 a 29 MB
+ * y en memoria convivían dos runtimes. Al resolver al mismo archivo, Vite lo
+ * empaqueta una vez y comparten `env` (y por tanto los wasmPaths locales).
+ */
 async function getOrt() {
   await getTransformers();
-  return import('onnxruntime-web-dist/ort.all.bundle.min.mjs');
+  return import('onnxruntime-web-dist/ort.webgpu.bundle.min.mjs');
 }
 
 /**
@@ -277,18 +316,8 @@ async function getOrt() {
  */
 async function runOnnxModel(cfg, image, onProgress, signal) {
   const ort = await getOrt();
-  onProgress?.(40);
-
-  let sess = _sessions.get(cfg.onnxUrl);
-  if (!sess) {
-    // Una sola sesión residente, igual que con los pipelines: ISNet pesa 42 MB
-    // y sumarlo a otro modelo ya cargado es la receta del bad_alloc.
-    for (const [url, old] of _sessions) {
-      if (url !== cfg.onnxUrl) { _sessions.delete(url); try { old.release?.(); } catch { /* noop */ } }
-    }
-    sess = await ort.InferenceSession.create(cfg.onnxUrl, { executionProviders: ['wasm'] });
-    _sessions.set(cfg.onnxUrl, sess);
-  }
+  /* La descarga (si la hay) ocupa el tramo 10–55 de la barra. */
+  const sess = await getOnnxSession(ort, cfg, (dl) => onProgress?.(10 + Math.round(dl * 0.45)));
   onProgress?.(60);
 
   const S = cfg.inputSize;
@@ -619,14 +648,9 @@ function upscaleMask(mask, mw, mh, w, h) {
 export async function warmupModel(modelId = 'general', onProgress) {
   const modelCfg = BG_MODELS[modelId] || BG_MODELS.general;
   if (modelCfg.runner === 'onnx') {
-    // No pasa por el pipeline: basta con crear la sesión para dejar el .onnx
-    // en la caché del navegador.
+    // No pasa por el pipeline: crear la sesión deja el .onnx en Cache Storage.
     const ort = await getOrt();
-    if (!_sessions.has(modelCfg.onnxUrl)) {
-      onProgress?.(50);
-      _sessions.set(modelCfg.onnxUrl,
-        await ort.InferenceSession.create(modelCfg.onnxUrl, { executionProviders: ['wasm'] }));
-    }
+    await getOnnxSession(ort, modelCfg, (dl) => onProgress?.(dl));
     onProgress?.(100);
     return true;
   }

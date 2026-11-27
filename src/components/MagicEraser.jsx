@@ -1,7 +1,8 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { Download, Eraser, Brush, Undo2, Redo2, Loader2, AlertTriangle, Zap, Columns2, HardDriveDownload, SlidersHorizontal, Crosshair, Maximize2, Plus, Minus } from 'lucide-react';
 import { downloadAndSaveFile, compressImageIfNeeded } from '../utils/downloadHelper';
-import { removeBackground, BG_MODELS, getModelBadgeLabels, getAvailableModels, getHiddenModelReason } from '../engine/backgroundRemoval';
+import { removeBackground, BG_MODELS, getModelBadgeLabels, getAvailableModels, getHiddenModelReason, getModelSizeMB } from '../engine/backgroundRemoval';
+import { getModelsCacheStatus, isMeteredConnection, CONFIRM_DOWNLOAD_MB } from '../engine/modelCache';
 import { isAbortError } from '../engine/abort';
 import { createClickSegmenter } from '../engine/clickSegment';
 import { guideFromRgba, guidedFilter } from '../engine/matting';
@@ -73,6 +74,13 @@ export default function MagicEraser() {
   const [models, setModels]                   = useState([]);
   const [hiddenReason, setHiddenReason]       = useState(null);
   const [burst, setBurst]                     = useState(null);
+  /* Qué modelos ya están guardados en el teléfono y cuánto pesa el elegido.
+     Con eso se avisa del tamaño ANTES de la primera descarga y, con datos
+     móviles, se pide confirmación: bajar 42 MB sin preguntar fue una queja
+     esperable. */
+  const [cachedMap, setCachedMap]             = useState({});
+  const [modelSizeMB, setModelSizeMB]         = useState(null);
+  const [confirmDownload, setConfirmDownload] = useState(false);
 
   const [brushMode, setBrushMode] = useState('erase');
   /* Selección por toque (SlimSAM). `samPoints` acumula los toques para poder
@@ -130,7 +138,19 @@ export default function MagicEraser() {
       setModelId((cur) => (list.some((m) => m.id === cur) ? cur : list[0]?.id || cur));
     }).catch(() => {});
     getHiddenModelReason().then(setHiddenReason).catch(() => {});
+    getAvailableModels()
+      .then((list) => getModelsCacheStatus(list))
+      .then(setCachedMap)
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    let alive = true;
+    getModelSizeMB(modelId).then((mb) => { if (alive) setModelSizeMB(mb); }).catch(() => {});
+    return () => { alive = false; };
+  }, [modelId]);
+
+  const needsDownload = cachedMap[modelId] === false;
 
   // ── File handler ────────────────────────────────────────────────────────────
   const handleFile = async (selected) => {
@@ -159,8 +179,13 @@ export default function MagicEraser() {
   };
 
   // ── Process image with selected model (engine service) ──────────────────────
-  const handleRemoveBackground = async () => {
+  const handleRemoveBackground = async ({ confirmed = false } = {}) => {
     if (!file) return;
+    if (!confirmed && needsDownload && (modelSizeMB || 0) >= CONFIRM_DOWNLOAD_MB && isMeteredConnection()) {
+      setConfirmDownload(true);
+      return;
+    }
+    setConfirmDownload(false);
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -198,6 +223,7 @@ export default function MagicEraser() {
       const cutoutImg = await loadImage(url);
 
       setCutoutUrl(url);
+      setCachedMap((m) => ({ ...m, [modelId]: true }));
       initEditor(cutoutImg);
 
       setIsProcessing(false);
@@ -760,13 +786,15 @@ export default function MagicEraser() {
                 <p className="model-hidden-note">{hiddenReason}</p>
               )}
 
-              {/* Aviso explícito antes de comprometer casi medio giga de datos */}
-              {selectedModel?.heavy && (
-                <div className="error-banner">
+              {/* Primera vez con este modelo: se dice cuánto baja ANTES de tocar el
+                  botón. Una vez guardado, el aviso desaparece. */}
+              {needsDownload && modelSizeMB != null && (
+                <div className={selectedModel?.heavy ? 'error-banner' : 'info-note'}>
                   <HardDriveDownload size={18} />
                   <span>
-                    Descarga grande ({badgeLabels[modelId] || '~490 MB'}). Recomendado
-                    solo con WiFi. Se guarda para usarlo sin conexión.
+                    La primera vez descarga {modelSizeMB} MB
+                    {selectedModel?.heavy || modelSizeMB >= 100 ? ' (mejor con WiFi)' : ''}.
+                    Después funciona sin conexión.
                   </span>
                 </div>
               )}
@@ -969,7 +997,7 @@ export default function MagicEraser() {
               <Download size={17} /> Guardar
             </button>
           ) : (
-            <button className="btn-primary btn-accent-rose" onClick={handleRemoveBackground}>
+            <button className="btn-primary btn-accent-rose" onClick={() => handleRemoveBackground()}>
               <Zap size={18} /> Eliminar fondo
             </button>
           )}
@@ -985,6 +1013,22 @@ export default function MagicEraser() {
           </button>
         </div>
       )}
+
+      {/* ── Confirmación de descarga con datos móviles ── */}
+      <Sheet open={confirmDownload} title="¿Descargar con datos móviles?" onClose={() => setConfirmDownload(false)}>
+        <p className="model-desc" style={{ marginBottom: '1rem' }}>
+          El modelo «{selectedModel?.label}» pesa {modelSizeMB} MB y todavía no está en tu
+          teléfono. Se descarga una sola vez y luego funciona sin conexión.
+        </p>
+        <div className="action-dock" style={{ position: 'static' }}>
+          <button className="btn-primary btn-accent-rose" onClick={() => handleRemoveBackground({ confirmed: true })}>
+            <HardDriveDownload size={17} /> Descargar {modelSizeMB} MB
+          </button>
+          <button className="btn-secondary" onClick={() => setConfirmDownload(false)}>
+            Esperar WiFi
+          </button>
+        </div>
+      </Sheet>
 
       {/* ── Hoja de ajustes: fondo, suavizado y estado offline ── */}
       <Sheet open={sheetOpen} title="Ajustes" onClose={() => setSheetOpen(false)}>
