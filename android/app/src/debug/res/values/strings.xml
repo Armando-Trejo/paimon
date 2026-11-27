@@ -1,0 +1,6 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!-- Solo para builds debug: se instala al lado de la versión de producción. -->
+<resources>
+    <string name="app_name">Paimon Dev</string>
+    <string name="title_activity_main">Paimon Dev</string>
+</resources>
